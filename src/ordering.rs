@@ -181,7 +181,7 @@ const DENSE_DEFAULT: f64 = 10.0;
 const DENSE_MIN: usize = 16;
 
 /// `κ(α, N) = max(16, ⌊α √N⌋)`; `usize::MAX` (never dense) for `α < 0`.
-fn dense_threshold(alpha: Option<f64>, big_n: usize) -> usize {
+pub(crate) fn dense_threshold(alpha: Option<f64>, big_n: usize) -> usize {
     let a = alpha.unwrap_or(DENSE_DEFAULT);
     if lt(a, 0.0) {
         return usize::MAX;
@@ -197,7 +197,7 @@ fn floor_usize(x: f64) -> usize {
 }
 
 /// A square check for the `Symmetric` target.
-fn square(pattern: &Pattern) -> Result<usize, SparseError> {
+pub(crate) fn square(pattern: &Pattern) -> Result<usize, SparseError> {
     let n = pattern.n_cols();
     if pattern.n_rows == n {
         Ok(n)
@@ -211,10 +211,10 @@ fn square(pattern: &Pattern) -> Result<usize, SparseError> {
 }
 
 /// Compressed lists: `idx[ptr[i]..ptr[i + 1]]` is list `i`.
-type Lists = (Vec<usize>, Vec<u32>);
+pub(crate) type Lists = (Vec<usize>, Vec<u32>);
 
 /// The off-diagonal adjacency of a symmetric pattern.
-fn adjacency(g: &Pattern) -> Lists {
+pub(crate) fn adjacency(g: &Pattern) -> Lists {
     let n = g.n_cols();
     let mut ptr = Vec::with_capacity(n + 1);
     let mut idx = Vec::with_capacity(g.nnz());
@@ -230,7 +230,7 @@ fn adjacency(g: &Pattern) -> Lists {
 /// Chapter 5.9 straight into the lists the engine takes: one transpose
 /// and one merge per column, no intermediate pattern), or, when `Sᵀ = S`
 /// (step A1′), the off-diagonal entries of `S` without the merge.
-fn sym_adjacency(s: &Pattern) -> Lists {
+pub(crate) fn sym_adjacency(s: &Pattern) -> Lists {
     let t = s.transpose();
     if t.row_idx == s.row_idx && t.col_ptr == s.col_ptr {
         adjacency(s)
@@ -276,7 +276,7 @@ fn no_lists(n: usize) -> Lists {
 }
 
 /// `fwd` = `ordered`, then the excluded indices of each group in order.
-fn finish(n: usize, mut fwd: Vec<u32>, groups: &[&[bool]]) -> Perm {
+pub(crate) fn finish(n: usize, mut fwd: Vec<u32>, groups: &[&[bool]]) -> Perm {
     for g in groups {
         fwd.extend((0..n).filter(|&j| g[j]).map(idx32));
     }

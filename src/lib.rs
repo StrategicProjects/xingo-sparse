@@ -251,6 +251,7 @@ pub mod factor;
 pub mod faer_ldl;
 pub mod index;
 pub mod kkt;
+pub mod nested;
 pub mod ordering;
 pub mod partition;
 pub mod perm;
@@ -295,6 +296,7 @@ pub use kkt::{
     CONDITION_ESTIMATE_STEPS, ConditionEstimate, EQUILIBRATION_PASSES, Inertia, KktForm, KktSolver,
     RefineReport, RefineWorkspace, Refinement, Regularization, ShiftScale,
 };
+pub use nested::NestedDissection;
 pub use ordering::{Amd, Colamd, Natural, Ordering, OrderingTarget};
 pub use partition::BlockPartition;
 pub use perm::{Pattern, Perm};
