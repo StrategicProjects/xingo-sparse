@@ -499,7 +499,10 @@
 //!     Algorithm W, and sending it through the hook would change the bits
 //!     of the second edition. The work vector holds no state between two
 //!     solves: every entry of `g` is written by the gather before it is
-//!     read, so nothing accumulates there.
+//!     read, so nothing accumulates there. (Since task NV4 `NaiveDense`
+//!     takes this path in `f64` for `n_r ≥ 16`, the threshold of its
+//!     `solve_min_rows`, on the vectorized Algorithms V′ and W′ of Chapter
+//!     5.16.1; `FaerDense` and the other scalar types keep the loops.)
 //!
 //! ## Algorithm S′ (Solve with the `LBLᵀ` factor)
 //! Algorithm S with: `y ← P′ x` by `fwd′`; the blocks walked by their

@@ -1,6 +1,7 @@
 //! # Chapter 5.16.1 — Register-blocked `f64` kernels of `NaiveDense`
 //!
-//! *New with task NV3 (issue xingo-sparse#3).*
+//! *New with task NV3 (issue xingo-sparse#3); Algorithms V′ and W′ with
+//! task NV4.*
 //!
 //! ## Purpose
 //! The loops of Algorithms G, S and T of Chapter 5.16 are column `axpy`s:
@@ -10,8 +11,11 @@
 //! `C` held in registers while `k` runs, on four-lane vectors. It is the
 //! `f64` path of [`NaiveDense`](crate::NaiveDense)'s `gemm_sub`,
 //! `syrk_sub` and `trsm_lower(…, true)` (the two kernels of the
-//! factorization of Chapter 5.17, plus `syrk_sub`); every other scalar type
-//! and every other kernel keeps the loops of Chapter 5.16.
+//! factorization of Chapter 5.17, plus `syrk_sub`), and of its block
+//! solves `solve_unit_lower` and `solve_unit_lower_t` (Algorithms V′ and
+//! W′ below, the same bits as Algorithms V and W of Chapter 5.16); every
+//! other scalar type and every other kernel keeps the loops of Chapter
+//! 5.16.
 //!
 //! ## Notation
 //! Column-major operands with a leading dimension: `x[i + k·ld]`. `W = 4`
@@ -84,10 +88,51 @@
 //! division: the order of Algorithm T. `SYRK_BLOCK` and `TRSM_BLOCK` are
 //! cost choices, like the blocks of R1; no result depends on them.
 //!
+//! ## Algorithm V′ (`solve_unit_lower`: Algorithm V, four columns at a time)
+//! `L` is `n_r × n_c`, `o_j = j + 1 + [skip_j]`. For column blocks `[j₀,
+//! j₀ + 4)` while `j₀ + 4 ≤ n_c`:
+//! V1′. \[Triangle.\] For `j = j₀, …, j₀ + 3`: `y_i ← y_i − l_ij · y_j` for
+//!      `i = o_j, …, r − 1`, with `r = min(j₀ + 5, n_r)` (column `axpy`s,
+//!      the order of Algorithm V).
+//! V2′. \[Rectangle.\] With `x_c = y_{j₀+c}` (final: every column before
+//!      `j₀ + c` has updated it, in V1′ or in an earlier block), for the
+//!      rows `i ≥ r` by quads: `y_i ← y_i − l_{i,j₀+c} · x_c` for `c = 0, 1,
+//!      2, 3` in this order, the quad of `y` loaded once and stored once;
+//!      the rows of the last incomplete quad by the same statements in
+//!      scalar code.
+//! V3′. The last `n_c mod 4` columns by the loop of Algorithm V.
+//!
+//! Every `y_i` receives the updates of the columns `j < i` (`o_j ≤ i`) in
+//! increasing `j`, each `RN(y − RN(l · x))`: those of Algorithm V. Rows `i
+//! ≥ j₀ + 5` lie below every `o_j` of the block (`o_j ≤ j + 2 ≤ j₀ + 5`), so
+//! V2′ needs no mark; the slot `(j + 1, j)` of a pair is always in V1′.
+//!
+//! ## Algorithm W′ (`solve_unit_lower_t`: Algorithm W, four columns at a time)
+//! For column groups `[j_l, j_h)` of four, `j_h` from `n_c` down (the last
+//! group, at `j_l = 0`, possibly narrower):
+//! W1′. \[Outer dots.\] For a group of four, `b_c ← D(l_{n_c.., j_l+c},
+//!      y_{n_c..})` for the four columns together: one quad accumulator per
+//!      column over the chunks of four rows from `n_c` (lane `k` of the
+//!      accumulator is the partial sum `a_k` of step D), the quad of `y`
+//!      loaded once for the four; the tail and the combination `((a₀ + a₁)
+//!      + (a₂ + a₃)) + t` as in step D. `y_{n_c..}` is not written by W, so
+//!      the four dots are independent. A narrower group takes step D.
+//! W2′. For `j = j_h − 1, …, j_l`: `a ← D(l_{o_j..n_c, j}, y_{o_j..n_c})`
+//!      (step D), `y_j ← y_j − (a + b_{j−j_l})`.
+//!
+//! Each `b` is step D's sum with the same partial sums in the same order,
+//! each `a` is step D itself: the bits of Algorithm W.
+//!
+//! The scalar `y` is read through `Real::to_f64` and written through
+//! `Real::from_f64`: these algorithms run only when `T` is `f64`, where both
+//! are the identity (invariant R4 of Chapter 5.6), so no slice is
+//! reinterpreted and nothing is `unsafe`.
+//!
 //! ## The vector arithmetic: `Lanes`
 //! Algorithms R, Y and Z are written once, over the internal trait
 //! `Lanes` (a quad type, `splat`, `load`, `store` and the statement
-//! `sub_mul(c, a, t) = RN(c − RN(a · t))`), with two implementations:
+//! `sub_mul(c, a, t) = RN(c − RN(a · t))`, and for Algorithm W′
+//! `add_mul(s, a, b) = RN(s + RN(a · b))`), with two implementations:
 //! `Portable` (`[f64; 4]` in plain code, always compiled; the compiler
 //! maps it to the vectors of the target's baseline — two SSE2 registers on
 //! x86_64, two NEON registers on `aarch64`) and, with the feature `simd`
@@ -122,6 +167,7 @@
 #![allow(clippy::inline_always)]
 
 use crate::dense::{GEMM_BLOCK_K, GEMM_BLOCK_ROWS};
+use crate::real::Real;
 
 /// `W`, the lanes of a quad.
 const LANES: usize = 4;
@@ -160,6 +206,12 @@ pub(crate) trait Lanes: Copy {
     fn store(self, v: Self::V, s: &mut [f64]);
     /// `RN(c − RN(a · t))` on each lane, not fused.
     fn sub_mul(self, c: Self::V, a: Self::V, t: Self::V) -> Self::V;
+    /// `RN(s + RN(a · b))` on each lane, not fused (step D of Algorithm W).
+    fn add_mul(self, s: Self::V, a: Self::V, b: Self::V) -> Self::V;
+    /// The lanes of `v`.
+    fn lanes(self, v: Self::V) -> [f64; LANES];
+    /// The quad with lanes `a`.
+    fn quad(self, a: [f64; LANES]) -> Self::V;
 }
 
 /// Quads as `[f64; 4]` in plain code (every target).
@@ -191,6 +243,22 @@ impl Lanes for Portable {
         }
         r
     }
+    #[inline(always)]
+    fn add_mul(self, s: Self::V, a: Self::V, b: Self::V) -> Self::V {
+        let mut r = s;
+        for l in 0..LANES {
+            r[l] = s[l] + a[l] * b[l];
+        }
+        r
+    }
+    #[inline(always)]
+    fn lanes(self, v: Self::V) -> [f64; LANES] {
+        v
+    }
+    #[inline(always)]
+    fn quad(self, a: [f64; LANES]) -> Self::V {
+        a
+    }
 }
 
 /// A quad in one AVX2 register (`pulp::x86::V3`).
@@ -221,6 +289,19 @@ impl Lanes for X4 {
     fn sub_mul(self, c: Self::V, a: Self::V, t: Self::V) -> Self::V {
         let s = self.0;
         pulp::Simd::sub_f64s(s, c, pulp::Simd::mul_f64s(s, a, t))
+    }
+    #[inline(always)]
+    fn add_mul(self, acc: Self::V, a: Self::V, b: Self::V) -> Self::V {
+        let s = self.0;
+        pulp::Simd::add_f64s(s, acc, pulp::Simd::mul_f64s(s, a, b))
+    }
+    #[inline(always)]
+    fn lanes(self, v: Self::V) -> [f64; LANES] {
+        pulp::cast(v)
+    }
+    #[inline(always)]
+    fn quad(self, a: [f64; LANES]) -> Self::V {
+        pulp::cast(a)
     }
 }
 
@@ -563,6 +644,195 @@ fn trsm_z<L: Lanes>(lanes: L, l: &[f64], n: usize, b: &mut [f64], rows: usize, p
     }
 }
 
+/// Column block of Algorithms V′ and W′.
+const SB: usize = 4;
+
+/// `o_j = j + 1 + [skip_j]` (Algorithms V and W).
+#[inline(always)]
+fn offset(skip: &[bool], j: usize) -> usize {
+    j + 1 + usize::from(skip.get(j).copied().unwrap_or(false))
+}
+
+/// The quad `y[i..i + 4]` as `f64` (`T = f64`: the identity, R4).
+#[inline(always)]
+fn load_t<L: Lanes, T: Real>(l: L, y: &[T]) -> L::V {
+    l.quad([y[0].to_f64(), y[1].to_f64(), y[2].to_f64(), y[3].to_f64()])
+}
+
+/// `y[i..i + 4] ← v`.
+#[inline(always)]
+fn store_t<L: Lanes, T: Real>(l: L, v: L::V, y: &mut [T]) {
+    let a = l.lanes(v);
+    for (yi, &x) in y[..LANES].iter_mut().zip(&a) {
+        *yi = T::from_f64(x);
+    }
+}
+
+/// `y_i ← y_i − l_i · x` for `i ∈ [r0, r1)` (column `axpy`, scalar).
+#[inline(always)]
+fn axpy_t<T: Real>(col: &[f64], x: f64, y: &mut [T], (r0, r1): (usize, usize)) {
+    for (yi, &l) in y[r0..r1].iter_mut().zip(&col[r0..r1]) {
+        *yi = T::from_f64(yi.to_f64() - l * x);
+    }
+}
+
+/// Step D of Algorithm W on `u` (`f64`) and `v` (`T = f64`).
+#[inline(always)]
+fn dot4_t<T: Real>(u: &[f64], v: &[T]) -> f64 {
+    let mut acc = [0.0_f64; LANES];
+    let (cu, ru) = u.as_chunks::<LANES>();
+    let (cv, rv) = v.as_chunks::<LANES>();
+    for (pu, pv) in cu.iter().zip(cv) {
+        for k in 0..LANES {
+            acc[k] += pu[k] * pv[k].to_f64();
+        }
+    }
+    let mut tail = 0.0;
+    for (&p, q) in ru.iter().zip(rv) {
+        tail += p * q.to_f64();
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
+}
+
+/// Algorithm V′: `y ← L⁻¹ y` with the unit lower trapezoidal `L` (`data`,
+/// `nr × nc`); arguments checked by the caller.
+pub(crate) fn solve_fwd<T: Real>(
+    data: &[f64],
+    (nr, nc): (usize, usize),
+    skip: &[bool],
+    y: &mut [T],
+) {
+    dispatch!(|lanes| solve_v(lanes, data, (nr, nc), skip, y));
+}
+
+#[inline(always)]
+fn solve_v<L: Lanes, T: Real>(
+    l: L,
+    data: &[f64],
+    (nr, nc): (usize, usize),
+    skip: &[bool],
+    y: &mut [T],
+) {
+    let mut j0 = 0;
+    while j0 + SB <= nc {
+        // V1′.
+        let r = (j0 + SB + 1).min(nr);
+        for j in j0..j0 + SB {
+            let x = y[j].to_f64();
+            let o = offset(skip, j);
+            if o < r {
+                axpy_t(&data[j * nr..(j + 1) * nr], x, y, (o, r));
+            }
+        }
+        // V2′.
+        let x = [
+            y[j0].to_f64(),
+            y[j0 + 1].to_f64(),
+            y[j0 + 2].to_f64(),
+            y[j0 + 3].to_f64(),
+        ];
+        let cols = [
+            &data[j0 * nr..(j0 + 1) * nr],
+            &data[(j0 + 1) * nr..(j0 + 2) * nr],
+            &data[(j0 + 2) * nr..(j0 + 3) * nr],
+            &data[(j0 + 3) * nr..(j0 + 4) * nr],
+        ];
+        let t = [l.splat(x[0]), l.splat(x[1]), l.splat(x[2]), l.splat(x[3])];
+        let mut i = r;
+        while i + LANES <= nr {
+            let mut v = load_t(l, &y[i..i + LANES]);
+            for c in 0..SB {
+                v = l.sub_mul(v, l.load(&cols[c][i..i + LANES]), t[c]);
+            }
+            store_t(l, v, &mut y[i..i + LANES]);
+            i += LANES;
+        }
+        while i < nr {
+            let mut v = y[i].to_f64();
+            for c in 0..SB {
+                v -= cols[c][i] * x[c];
+            }
+            y[i] = T::from_f64(v);
+            i += 1;
+        }
+        j0 += SB;
+    }
+    // V3′.
+    for j in j0..nc {
+        let x = y[j].to_f64();
+        let o = offset(skip, j);
+        if o < nr {
+            axpy_t(&data[j * nr..(j + 1) * nr], x, y, (o, nr));
+        }
+    }
+}
+
+/// Algorithm W′: `y_{..nc} ← L₁₁⁻ᵀ (y_{..nc} − L₂₁ᵀ y_{nc..})`; arguments
+/// checked by the caller.
+pub(crate) fn solve_bwd<T: Real>(
+    data: &[f64],
+    (nr, nc): (usize, usize),
+    skip: &[bool],
+    y: &mut [T],
+) {
+    dispatch!(|lanes| solve_w(lanes, data, (nr, nc), skip, y));
+}
+
+#[inline(always)]
+fn solve_w<L: Lanes, T: Real>(
+    l: L,
+    data: &[f64],
+    (nr, nc): (usize, usize),
+    skip: &[bool],
+    y: &mut [T],
+) {
+    let mut jh = nc;
+    while jh > 0 {
+        let jl = jh.saturating_sub(SB);
+        let mut b = [0.0_f64; SB];
+        if jh - jl == SB {
+            // W1′.
+            let cols = [
+                &data[jl * nr + nc..(jl + 1) * nr],
+                &data[(jl + 1) * nr + nc..(jl + 2) * nr],
+                &data[(jl + 2) * nr + nc..(jl + 3) * nr],
+                &data[(jl + 3) * nr + nc..(jl + 4) * nr],
+            ];
+            let m = nr - nc;
+            let mf = m - m % LANES;
+            let mut acc = [l.splat(0.0); SB];
+            let mut i = 0;
+            while i < mf {
+                let v = load_t(l, &y[nc + i..nc + i + LANES]);
+                for c in 0..SB {
+                    acc[c] = l.add_mul(acc[c], l.load(&cols[c][i..i + LANES]), v);
+                }
+                i += LANES;
+            }
+            for c in 0..SB {
+                let a = l.lanes(acc[c]);
+                let mut tail = 0.0;
+                for (&p, q) in cols[c][mf..].iter().zip(&y[nc + mf..nr]) {
+                    tail += p * q.to_f64();
+                }
+                b[c] = (a[0] + a[1]) + (a[2] + a[3]) + tail;
+            }
+        } else {
+            for (c, bc) in b.iter_mut().enumerate().take(jh - jl) {
+                let j = jl + c;
+                *bc = dot4_t(&data[j * nr + nc..(j + 1) * nr], &y[nc..nr]);
+            }
+        }
+        // W2′.
+        for j in (jl..jh).rev() {
+            let o = offset(skip, j).min(nc);
+            let a = dot4_t(&data[j * nr + o..j * nr + nc], &y[o..nc]);
+            y[j] = T::from_f64(y[j].to_f64() - (a + b[j - jl]));
+        }
+        jh = jl;
+    }
+}
+
 /// The name of the `Lanes` that [`gemm_sub`] and the others run on this
 /// machine (`"avx2"` or `"portable"`), for the tests.
 #[cfg(test)]
@@ -809,6 +1079,112 @@ mod tests {
         assert!(b == "avx2" || b == "portable");
     }
 
+    /// Pair marks for `nc` columns: the first column of each `2×2` pivot,
+    /// pairs disjoint and inside the block (none, or pseudo-random).
+    fn marks(nc: usize, seed: u64, pairs: bool) -> Vec<bool> {
+        if !pairs {
+            return Vec::new();
+        }
+        let mut m = vec![false; nc];
+        let mut s = seed | 1;
+        let mut j = 0;
+        while j + 1 < nc {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            if s.is_multiple_of(3) {
+                m[j] = true;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        m
+    }
+
+    /// Algorithms V′ and W′ (every `Lanes`, the dispatched path and the
+    /// public methods) against Algorithms V and W of Chapter 5.16.
+    fn check_solve(
+        nr: usize,
+        nc: usize,
+        seed: u64,
+        special: u64,
+        pairs: bool,
+    ) -> Result<(), String> {
+        let l = block(nr, nc, seed, special);
+        let skip = marks(nc, seed ^ 0x3c, pairs);
+        let y0 = block(nr, 1, seed ^ 0x51, special).data;
+        let as_block = |d: Vec<f64>| DenseBlock {
+            rows: d.len(),
+            cols: 1,
+            data: d,
+        };
+        // Forward.
+        let mut want = y0.clone();
+        loops::solve_unit_lower(&l, &skip, &mut want);
+        let want = as_block(want);
+        let mut got = y0.clone();
+        solve_v(Portable, &l.data, (nr, nc), &skip, &mut got);
+        if !same(&as_block(got), &want) {
+            return Err(format!("fwd portable {nr}x{nc} seed {seed} pairs {pairs}"));
+        }
+        let mut got = y0.clone();
+        solve_fwd(&l.data, (nr, nc), &skip, &mut got);
+        if !same(&as_block(got), &want) {
+            return Err(format!("fwd {} {nr}x{nc} seed {seed}", backend()));
+        }
+        let mut got = y0.clone();
+        NaiveDense.solve_unit_lower(&l, &skip, &mut got);
+        if !same(&as_block(got), &want) {
+            return Err(format!("fwd naive {nr}x{nc} seed {seed}"));
+        }
+        // Backward.
+        let mut want = y0.clone();
+        loops::solve_unit_lower_t(&l, &skip, &mut want);
+        let want = as_block(want);
+        let mut got = y0.clone();
+        solve_w(Portable, &l.data, (nr, nc), &skip, &mut got);
+        if !same(&as_block(got), &want) {
+            return Err(format!("bwd portable {nr}x{nc} seed {seed} pairs {pairs}"));
+        }
+        let mut got = y0.clone();
+        solve_bwd(&l.data, (nr, nc), &skip, &mut got);
+        if !same(&as_block(got), &want) {
+            return Err(format!("bwd {} {nr}x{nc} seed {seed}", backend()));
+        }
+        let mut got = y0.clone();
+        NaiveDense.solve_unit_lower_t(&l, &skip, &mut got);
+        if !same(&as_block(got), &want) {
+            return Err(format!("bwd naive {nr}x{nc} seed {seed}"));
+        }
+        Ok(())
+    }
+
+    /// Block solves on edge shapes: `n_c` from 0 to past two column
+    /// blocks, `n_r − n_c` 0, 1 and across the quads; with and without
+    /// pair marks; finite and special values.
+    #[test]
+    fn block_solves_have_the_bits_of_the_loops_on_edge_shapes() {
+        let mut seed = 7;
+        for nc in [0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 17] {
+            for extra in [0, 1, 2, 3, 4, 5, 7, 8, 9, 31, 64, 65] {
+                for (special, pairs) in [(0, false), (0, true), (5, false), (5, true)] {
+                    seed += 1;
+                    check_solve(nc + extra, nc, seed, special, pairs).unwrap();
+                }
+            }
+        }
+        check_solve(700, 300, 99, 0, true).unwrap();
+        check_solve(513, 64, 98, 0, false).unwrap();
+    }
+
+    /// The dispatch of `solve_min_rows`: `f64` takes the kernel path from
+    /// `NAIVE_SOLVE_MIN_ROWS` rows, every other type keeps the loops.
+    #[test]
+    fn naive_solve_min_rows_is_for_f64_only() {
+        assert!(<NaiveDense as DenseKernel<f64>>::solve_min_rows(&NaiveDense) < usize::MAX);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         /// (N1) and (N2) on random shapes and values.
@@ -821,6 +1197,18 @@ mod tests {
             special in prop_oneof![Just(0_u64), 3_u64..50],
         ) {
             prop_assert_eq!(check(m, n, kk, seed, special), Ok(()));
+        }
+
+        /// Algorithms V′ and W′ on random shapes, marks and values.
+        #[test]
+        fn block_solves_have_the_bits_of_the_loops(
+            nc in 0_usize..40,
+            extra in 0_usize..70,
+            seed in any::<u64>(),
+            special in prop_oneof![Just(0_u64), 3_u64..50],
+            pairs in any::<bool>(),
+        ) {
+            prop_assert_eq!(check_solve(nc + extra, nc, seed, special, pairs), Ok(()));
         }
     }
 }

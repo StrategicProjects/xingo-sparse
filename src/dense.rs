@@ -192,12 +192,18 @@
 //! (D4) The provided methods return the bits of the solve of 0.3.x. An
 //!      implementation *should* return the bits of the provided methods;
 //!      one that does not must say so in its documentation (as `FaerDense`
-//!      does for the factorization kernels). `NaiveDense` and `FaerDense`
-//!      do not override them in 0.4.0. Tested with a kernel that sends
-//!      every supernode through the provided methods (Chapter 5.17).
+//!      does for the factorization kernels). `FaerDense` does not override
+//!      them. `NaiveDense` overrides them for `T = f64` only, with
+//!      Algorithms V′ and W′ of Chapter 5.16.1, which return their bits
+//!      (task NV4). Tested with a kernel that sends every supernode through
+//!      the provided methods (Chapter 5.17), and bit for bit in Chapter
+//!      5.16.1.
 //! (D5) [`DenseKernel::solve_min_rows`] is a cost switch, never a
 //!      numerical one: by (D4) the solution does not depend on it for a
-//!      conforming kernel.
+//!      conforming kernel. `NaiveDense` returns `NAIVE_SOLVE_MIN_ROWS` for
+//!      `T = f64` (chosen by a sweep of the whole solve, task NV4) and
+//!      `usize::MAX` — the loops of the second edition — for every other
+//!      `T`, whose solves are not changed.
 //!
 //! ## Invariants
 //! (D1) After `potrf`, `L Lᵀ = A` (lower triangle) to working precision.
@@ -332,15 +338,7 @@ pub trait DenseKernel<T: Real> {
     /// `skip` has another length.
     fn solve_unit_lower(&self, l: &DenseBlock<T>, skip: &[bool], y: &mut [T]) {
         check_solve(l, skip, y);
-        let (nr, nc) = (l.rows, l.cols);
-        for j in 0..nc {
-            let o = solve_offset(skip, j);
-            let xj = y[j];
-            let col = &l.data[j * nr..(j + 1) * nr];
-            for (yi, &lij) in y[o..].iter_mut().zip(&col[o..]) {
-                *yi -= lij * xj;
-            }
-        }
+        loops::solve_unit_lower(l, skip, y);
     }
 
     /// Backward half, `y_{..cols} ← L₁₁⁻ᵀ (y_{..cols} − L₂₁ᵀ y_{cols..})`
@@ -350,14 +348,7 @@ pub trait DenseKernel<T: Real> {
     /// As [`DenseKernel::solve_unit_lower`].
     fn solve_unit_lower_t(&self, l: &DenseBlock<T>, skip: &[bool], y: &mut [T]) {
         check_solve(l, skip, y);
-        let (nr, nc) = (l.rows, l.cols);
-        for j in (0..nc).rev() {
-            let o = solve_offset(skip, j);
-            let col = &l.data[j * nr..(j + 1) * nr];
-            let a = dot4(&col[o..nc], &y[o..nc]);
-            let b = dot4(&col[nc..], &y[nc..]);
-            y[j] -= a + b;
-        }
+        loops::solve_unit_lower_t(l, skip, y);
     }
 }
 
@@ -670,15 +661,81 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
     fn name(&self) -> &'static str {
         "naive"
     }
+
+    /// [`NAIVE_SOLVE_MIN_ROWS`] for `T = f64` (Algorithms V′ and W′ of
+    /// Chapter 5.16.1), `usize::MAX` — the loops — otherwise (invariant
+    /// (D5)).
+    fn solve_min_rows(&self) -> usize {
+        if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f64>() {
+            NAIVE_SOLVE_MIN_ROWS
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn solve_unit_lower(&self, l: &DenseBlock<T>, skip: &[bool], y: &mut [T]) {
+        check_solve(l, skip, y);
+        if let Some(l) = as_f64(l) {
+            // Algorithm V′ of Chapter 5.16.1: the same bits.
+            crate::dense_f64::solve_fwd(&l.data, (l.rows, l.cols), skip, y);
+            return;
+        }
+        loops::solve_unit_lower(l, skip, y);
+    }
+
+    fn solve_unit_lower_t(&self, l: &DenseBlock<T>, skip: &[bool], y: &mut [T]) {
+        check_solve(l, skip, y);
+        if let Some(l) = as_f64(l) {
+            // Algorithm W′ of Chapter 5.16.1: the same bits.
+            crate::dense_f64::solve_bwd(&l.data, (l.rows, l.cols), skip, y);
+            return;
+        }
+        loops::solve_unit_lower_t(l, skip, y);
+    }
 }
+
+/// The smallest `n_r` of a block whose `f64` solves `NaiveDense` takes
+/// through the kernel path (step S0′ of Chapter 5.17) — a cost switch, not
+/// a numerical threshold (invariant (D5)): below it the gather and the
+/// scatter cost more than the loops. Chosen by a sweep of the whole solve
+/// on the KKT systems of the ten largest Netlib LPs (task NV4).
+const NAIVE_SOLVE_MIN_ROWS: usize = 16;
 
 /// The loops of Algorithms G, S and T (`transpose = true`) for every `T`:
 /// the path of the extended types, and the reference that the `f64` path
 /// of Chapter 5.16.1 equals bit for bit (its invariant (N1)). Dimensions
 /// are checked by the callers.
 pub(crate) mod loops {
-    use super::{DenseBlock, GEMM_BLOCK_K, GEMM_BLOCK_ROWS};
+    use super::{DenseBlock, GEMM_BLOCK_K, GEMM_BLOCK_ROWS, dot4, solve_offset};
     use crate::real::Real;
+
+    /// Algorithm V (the provided [`super::DenseKernel::solve_unit_lower`]);
+    /// arguments checked by the caller.
+    pub(crate) fn solve_unit_lower<T: Real>(l: &DenseBlock<T>, skip: &[bool], y: &mut [T]) {
+        let (nr, nc) = (l.rows, l.cols);
+        for j in 0..nc {
+            let o = solve_offset(skip, j);
+            let xj = y[j];
+            let col = &l.data[j * nr..(j + 1) * nr];
+            for (yi, &lij) in y[o..].iter_mut().zip(&col[o..]) {
+                *yi -= lij * xj;
+            }
+        }
+    }
+
+    /// Algorithm W (the provided
+    /// [`super::DenseKernel::solve_unit_lower_t`]); arguments checked by the
+    /// caller.
+    pub(crate) fn solve_unit_lower_t<T: Real>(l: &DenseBlock<T>, skip: &[bool], y: &mut [T]) {
+        let (nr, nc) = (l.rows, l.cols);
+        for j in (0..nc).rev() {
+            let o = solve_offset(skip, j);
+            let col = &l.data[j * nr..(j + 1) * nr];
+            let a = dot4(&col[o..nc], &y[o..nc]);
+            let b = dot4(&col[nc..], &y[nc..]);
+            y[j] -= a + b;
+        }
+    }
 
     /// `X Lᵀ = B`: row i of X solves L xᵢ = bᵢ (forward substitution), all
     /// rows at once, column by column of B: column j of X is (b_j −
