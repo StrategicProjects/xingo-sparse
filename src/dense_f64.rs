@@ -30,40 +30,56 @@
 //!     [`GEMM_BLOCK_ROWS`](crate::dense::GEMM_BLOCK_ROWS) rows and, inside,
 //!     `k` blocks `[k₀, k₁)` of [`GEMM_BLOCK_K`](crate::dense::GEMM_BLOCK_K)
 //!     — the blocking of Algorithm G, in increasing `k₀`:
-//! R2. \[Tiles.\] For each full tile (`NR` columns `j₀..j₀+NR`, `MR` rows
-//!     `i..i+MR` inside the row block): load the tile into eight quads (two
-//!     per column), then for `k = k₀, …, k₁ − 1`: load the two quads of
-//!     `A[i..i+MR, k]`, and for each column `j` of the tile splat `b_jk` and
-//!     apply the statement on the two quads; store the tile.
-//! R3. \[Edges.\] The rows of the row block below the last full tile, and
+//! R2′. \[Pack `A`.\] If the block has full tiles, copy `A[i₀.., k₀..k₁]`
+//!     by panels of `MR` rows (panel `p`, step `k`: `MR` consecutive
+//!     values), so the tiles read it contiguously.
+//! R2″. \[Pack `B`.\] For each column tile `j₀..j₀+NR`, copy
+//!     `B[j₀..j₀+NR, k₀..k₁]` (`NR` consecutive values per `k`).
+//! R2. \[Tiles.\] For each panel (`MR` rows `i..i+MR` inside the row
+//!     block): load the tile into eight quads (two per column), then for `k
+//!     = k₀, …, k₁ − 1`: load the two quads of `A[i..i+MR, k]`, and for each
+//!     column `j` of the tile splat `b_jk` and apply the statement on the
+//!     two quads; store the tile.
+//! R3. \[Edges.\] The rows of the row block below the last full panel, and
 //!     the columns after the last full column tile, run the statement by
-//!     the scalar loop of Algorithm G over the same `[k₀, k₁)`.
+//!     the scalar loop of Algorithm G over the same `[k₀, k₁)`, on the
+//!     unpacked operands.
 //!
-//! Every entry of `C` is in exactly one tile or one edge per `(row block,
-//! k block)` pair and receives the statement for `k ∈ [k₀, k₁)` in
-//! increasing order; the `k` blocks come in increasing order; between two
-//! `k` blocks the entry is stored as an `f64`, which is what the scalar
-//! loop holds there too. Lanes are distinct entries of `C`, never terms of
-//! one sum. Hence (N1) below.
+//! Packing copies values and changes no operation. Every entry of `C` is
+//! in exactly one tile or one edge per `(row block, k block)` pair and
+//! receives the statement for `k ∈ [k₀, k₁)` in increasing order; the `k`
+//! blocks come in increasing order; between two `k` blocks the entry is
+//! stored as an `f64`, which is what the scalar loop holds there too.
+//! Lanes are distinct entries of `C`, never terms of one sum. Hence (N1)
+//! below.
 //!
 //! ## Algorithm Y (`syrk_sub`: `C ← C − A Aᵀ`, lower triangle)
-//! Y1. For `k` blocks `[k₀, k₁)` as in R1, and column tiles `j₀..j₀+NR`:
-//! Y2. the triangle `i ∈ [j₀, j₀+NR)`, `i ≥ j`, by the scalar loop;
-//! Y3. the rectangle `i ∈ [j₀+NR, n)` by Algorithm R on `B = A[j₀..j₀+NR, :]`;
-//! Y4. the last `n mod NR` columns (rows `i ≥ j`) by the scalar loop.
+//! Y1. For `k` blocks `[k₀, k₁)` as in R1, and diagonal blocks `[j_b, j_b′)`
+//!     of `SYRK_BLOCK` columns, for each column tile `[j₀, j₁)` of `NR`
+//!     columns (the last one possibly narrower) inside the block:
+//! Y2. the triangle `i ∈ [j₀, j₁)`, `i ≥ j`, by the scalar loop;
+//! Y3. the rectangle `i ∈ [j₁, j_b′)` by Algorithm R on `B = A[j₀..j₁, :]`;
+//! Y4. after the tiles of the block, the rectangle `i ∈ [j_b′, n)`, `j ∈
+//!     [j_b, j_b′)` by Algorithm R on `B = A[j_b..j_b′, :]`.
+//!
+//! Each entry `(i, j)`, `i ≥ j`, is in exactly one of Y2–Y4 per `k` block.
 //!
 //! ## Algorithm Z (`trsm_lower(L, B, true)`: `X Lᵀ = B`, `B` is `m × n`)
-//! For column tiles `[j₀, j₁)` of `NR` columns (the last one possibly
-//! narrower), in increasing `j₀`:
-//! Z1. \[Rectangle.\] `X[:, j₀..j₁] ← X[:, j₀..j₁] − X[:, 0..j₀] L[j₀..j₁, 0..j₀]ᵀ`
-//!     by Algorithm R (inner index `k < j₀`; the columns `< j₀` are final);
+//! For blocks `[j_b, j_b′)` of `TRSM_BLOCK` columns, in increasing `j_b`:
+//! Z1. \[Rectangle.\] `X[:, j_b..j_b′] ← X[:, j_b..j_b′] − X[:, 0..j_b]
+//!     L[j_b..j_b′, 0..j_b]ᵀ` by Algorithm R (inner index `k < j_b`; those
+//!     columns are final).
+//! Then, for column tiles `[j₀, j₁)` of `NR` columns inside the block:
+//! Z1′. `X[:, j₀..j₁] ← X[:, j₀..j₁] − X[:, j_b..j₀] L[j₀..j₁, j_b..j₀]ᵀ` by
+//!     Algorithm R;
 //! Z2. \[Triangle.\] for `j = j₀, …, j₁ − 1`: for `k = j₀, …, j − 1`,
 //!     `x_j ← x_j − x_k · l_jk` (column `axpy`), then `x_j ← x_j / l_jj`
 //!     (a division, as in Algorithm T, never a multiplication by `1/l_jj`).
 //!
-//! Each entry of column `j` receives the statement for `k = 0, …, j₀ − 1`
-//! (Z1) and then `k = j₀, …, j − 1` (Z2), then the division: the order of
-//! Algorithm T.
+//! Each entry of column `j` receives the statement for `k = 0, …, j_b − 1`
+//! (Z1), `k = j_b, …, j₀ − 1` (Z1′) and `k = j₀, …, j − 1` (Z2), then the
+//! division: the order of Algorithm T. `SYRK_BLOCK` and `TRSM_BLOCK` are
+//! cost choices, like the blocks of R1; no result depends on them.
 //!
 //! ## The vector arithmetic: `Lanes`
 //! Algorithms R, Y and Z are written once, over the internal trait
@@ -110,6 +126,12 @@ const LANES: usize = 4;
 const MR: usize = 2 * LANES;
 /// Columns of a register tile.
 const NR: usize = 4;
+/// Columns of `C` per diagonal block of Algorithm Y (a cost choice: the
+/// triangles of the tiles run in scalar code).
+const SYRK_BLOCK: usize = 64;
+/// Columns of `X` per block of Algorithm Z (a cost choice: the part of a
+/// block above its own columns runs on narrow tiles).
+const TRSM_BLOCK: usize = 16;
 
 /// Four `f64` lanes and the statement of the kernels (the chapter).
 pub(crate) trait Lanes: Copy {
@@ -215,32 +237,29 @@ struct Mat<'a> {
     ld: usize,
 }
 
-/// Step R2 on the tile at `C[ci + i, j]` (`i < MR`, `j < NR`): `A` rows
-/// from `ai`, `B` rows from `bj`, `k ∈ [k0, k1)`.
+/// Packed copies of the operands of one cache block (steps R2′, R2″):
+/// copies, so the arithmetic and its order are unchanged.
+#[derive(Default)]
+struct Pack {
+    /// `A[i₀.., k₀..k₁]` by panels of `MR` rows: panel `p`, step `k` at
+    /// `(p·kc + k − k₀)·MR`.
+    a: Vec<f64>,
+    /// `B[j₀..j₀+NR, k₀..k₁]`: step `k` at `(k − k₀)·NR`.
+    b: Vec<f64>,
+}
+
+/// Step R2 on the tile at `C[ci + i, j]` (`i < MR`, `j < NR`) from a
+/// packed panel `ap` of `A` and `bp` of `B` (the same number of steps).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)] // the operands of one tile
-fn tile<L: Lanes>(
-    l: L,
-    a: Mat<'_>,
-    ai: usize,
-    b: Mat<'_>,
-    bj: usize,
-    c: &mut [f64],
-    ldc: usize,
-    ci: usize,
-    k0: usize,
-    k1: usize,
-) {
+fn tile<L: Lanes>(l: L, ap: &[f64], bp: &[f64], c: &mut [f64], ldc: usize, ci: usize) {
     // (No closure here: see the chapter on `vectorize`.)
     let mut acc = [[l.splat(0.0); 2]; NR];
     for (j, q) in acc.iter_mut().enumerate() {
         let s = &c[ci + j * ldc..ci + j * ldc + MR];
         *q = [l.load(&s[..LANES]), l.load(&s[LANES..])];
     }
-    for k in k0..k1 {
-        let ak = &a.data[a.off + ai + k * a.ld..a.off + ai + k * a.ld + MR];
+    for (ak, bk) in ap.as_chunks::<MR>().0.iter().zip(bp.as_chunks::<NR>().0) {
         let (a0, a1) = (l.load(&ak[..LANES]), l.load(&ak[LANES..]));
-        let bk = &b.data[b.off + bj + k * b.ld..b.off + bj + k * b.ld + NR];
         for (q, &t) in acc.iter_mut().zip(bk) {
             let t = l.splat(t);
             q[0] = l.sub_mul(q[0], a0, t);
@@ -254,10 +273,9 @@ fn tile<L: Lanes>(
     }
 }
 
-/// The scalar statement on `C[ci + i, j]` for `i ∈ [r0, r1)`, `j ∈ [c0,
-/// c1)`, `k ∈ [k0, k1)` — the loop of Algorithm G (step R3).
+/// The scalar statement on `C[i, j]` for `i ∈ [r0, r1)`, `j ∈ [c0, c1)`,
+/// `k ∈ [k0, k1)` — the loop of Algorithm G (step R3).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn edge(
     a: Mat<'_>,
     b: Mat<'_>,
@@ -292,28 +310,44 @@ fn gemm_r<L: Lanes>(
     b: Mat<'_>,
     c: &mut [f64],
     ldc: usize,
-    m: usize,
-    n: usize,
+    (m, n): (usize, usize),
     (k0, k1): (usize, usize),
+    pack: &mut Pack,
 ) {
     let nf = n - n % NR;
     // R1.
     let mut i0 = 0;
     while i0 < m {
         let i1 = (i0 + GEMM_BLOCK_ROWS).min(m);
-        let mf = i0 + (i1 - i0) - (i1 - i0) % MR;
+        let np = (i1 - i0) / MR;
+        let mf = i0 + np * MR;
         let mut p0 = k0;
         while p0 < k1 {
             let p1 = (p0 + GEMM_BLOCK_K).min(k1);
-            // R2.
-            let mut j0 = 0;
-            while j0 < nf {
-                let mut i = i0;
-                while i < mf {
-                    tile(l, a, i, b, j0, &mut c[j0 * ldc..], ldc, i, p0, p1);
-                    i += MR;
+            let kc = p1 - p0;
+            if np > 0 && nf > 0 {
+                // R2′: pack the panels of A.
+                pack.a.clear();
+                for p in 0..np {
+                    for k in p0..p1 {
+                        let s = a.off + i0 + p * MR + k * a.ld;
+                        pack.a.extend_from_slice(&a.data[s..s + MR]);
+                    }
                 }
-                j0 += NR;
+                let mut j0 = 0;
+                while j0 < nf {
+                    // R2″: pack the rows j0..j0 + NR of B.
+                    pack.b.clear();
+                    for k in p0..p1 {
+                        let s = b.off + j0 + k * b.ld;
+                        pack.b.extend_from_slice(&b.data[s..s + NR]);
+                    }
+                    // R2.
+                    for (p, ap) in pack.a.chunks_exact(kc * MR).enumerate() {
+                        tile(l, ap, &pack.b, &mut c[j0 * ldc..], ldc, i0 + p * MR);
+                    }
+                    j0 += NR;
+                }
             }
             // R3.
             edge(a, b, c, ldc, (mf, i1), (0, nf), (p0, p1));
@@ -336,44 +370,79 @@ pub(crate) fn gemm_sub(a: &[f64], (m, kk): (usize, usize), b: &[f64], n: usize, 
         off: 0,
         ld: n,
     };
-    dispatch!(|lanes| gemm_r(lanes, a, b, c, m, m, n, (0, kk)));
+    let pack = &mut Pack::default();
+    dispatch!(|lanes| gemm_r(lanes, a, b, c, m, (m, n), (0, kk), pack));
 }
 
 /// `C ← C − A Aᵀ` (lower triangle of the `n × n` `C`) on `f64` (Algorithm
 /// Y); dimensions checked by the caller.
 pub(crate) fn syrk_sub(a: &[f64], (n, kk): (usize, usize), c: &mut [f64]) {
-    dispatch!(|lanes| syrk_y(lanes, a, n, kk, c));
+    let pack = &mut Pack::default();
+    dispatch!(|lanes| syrk_y(lanes, a, n, kk, c, pack));
 }
 
 #[inline(always)]
-fn syrk_y<L: Lanes>(l: L, a: &[f64], n: usize, kk: usize, c: &mut [f64]) {
-    let nf = n - n % NR;
+fn syrk_y<L: Lanes>(l: L, a: &[f64], n: usize, kk: usize, c: &mut [f64], pack: &mut Pack) {
     let mut k0 = 0;
     while k0 < kk {
         let k1 = (k0 + GEMM_BLOCK_K).min(kk);
-        let mut j0 = 0;
-        while j0 < nf {
-            // Y2.
-            lower_edge(a, n, c, j0, j0 + NR, (k0, k1));
-            // Y3: rows j0 + NR.., columns j0..j0 + NR.
-            let r0 = j0 + NR;
-            let am = Mat {
-                data: a,
-                off: r0,
-                ld: n,
-            };
-            let bm = Mat {
-                data: a,
-                off: j0,
-                ld: n,
-            };
-            gemm_r(l, am, bm, &mut c[r0 + j0 * n..], n, n - r0, NR, (k0, k1));
-            j0 += NR;
+        let mut jb = 0;
+        while jb < n {
+            let jb1 = (jb + SYRK_BLOCK).min(n);
+            let mut j0 = jb;
+            while j0 < jb1 {
+                let j1 = (j0 + NR).min(jb1);
+                // Y2: the triangle of the tile.
+                lower_edge(a, n, c, j0, j1, (k0, k1));
+                // Y3: rows j1..jb1 of the diagonal block.
+                rect(l, a, n, c, (j1, jb1), (j0, j1), (k0, k1), pack);
+                j0 = j1;
+            }
+            // Y4: rows jb1.. under the diagonal block.
+            rect(l, a, n, c, (jb1, n), (jb, jb1), (k0, k1), pack);
+            jb = jb1;
         }
-        // Y4.
-        lower_edge(a, n, c, nf, n, (k0, k1));
         k0 = k1;
     }
+}
+
+/// Algorithm R on `C[r0..r1, c0..c1] −= A[r0..r1, k] A[c0..c1, k]ᵀ` (one
+/// rectangle of Algorithm Y; `C` and `A` are `n` rows high).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn rect<L: Lanes>(
+    l: L,
+    a: &[f64],
+    n: usize,
+    c: &mut [f64],
+    (r0, r1): (usize, usize),
+    (c0, c1): (usize, usize),
+    ks: (usize, usize),
+    pack: &mut Pack,
+) {
+    if r0 >= r1 || c0 >= c1 {
+        return;
+    }
+    let am = Mat {
+        data: a,
+        off: r0,
+        ld: n,
+    };
+    let bm = Mat {
+        data: a,
+        off: c0,
+        ld: n,
+    };
+    gemm_r(
+        l,
+        am,
+        bm,
+        &mut c[r0 + c0 * n..],
+        n,
+        (r1 - r0, c1 - c0),
+        ks,
+        pack,
+    );
 }
 
 /// The scalar statement of Algorithm S on the columns `[c0, c1)` of `C`,
@@ -395,16 +464,18 @@ fn lower_edge(a: &[f64], n: usize, c: &mut [f64], c0: usize, c1: usize, (k0, k1)
 /// `X Lᵀ = B` in place (Algorithm Z): `B` is `rows × n`, `L` is `n × n`
 /// non-unit lower triangular; dimensions checked by the caller.
 pub(crate) fn trsm_lower_t(l: &[f64], n: usize, b: &mut [f64], rows: usize) {
-    dispatch!(|lanes| trsm_z(lanes, l, n, b, rows));
+    let pack = &mut Pack::default();
+    dispatch!(|lanes| trsm_z(lanes, l, n, b, rows, pack));
 }
 
 #[inline(always)]
-fn trsm_z<L: Lanes>(lanes: L, l: &[f64], n: usize, b: &mut [f64], rows: usize) {
-    let mut j0 = 0;
-    while j0 < n {
-        let j1 = (j0 + NR).min(n);
-        let (done, rest) = b.split_at_mut(j0 * rows);
-        // Z1: X[:, j0..j1] −= X[:, ..j0] L[j0..j1, ..j0]ᵀ.
+fn trsm_z<L: Lanes>(lanes: L, l: &[f64], n: usize, b: &mut [f64], rows: usize, pack: &mut Pack) {
+    let mut jb = 0;
+    while jb < n {
+        // Z0: a block of TRSM_BLOCK columns.
+        let jb1 = (jb + TRSM_BLOCK).min(n);
+        let (done, block) = b.split_at_mut(jb * rows);
+        // Z1: X[:, jb..jb1] −= X[:, ..jb] L[jb..jb1, ..jb]ᵀ.
         let am = Mat {
             data: done,
             off: 0,
@@ -412,29 +483,56 @@ fn trsm_z<L: Lanes>(lanes: L, l: &[f64], n: usize, b: &mut [f64], rows: usize) {
         };
         let bm = Mat {
             data: l,
-            off: j0,
+            off: jb,
             ld: n,
         };
-        gemm_r(lanes, am, bm, rest, rows, rows, j1 - j0, (0, j0));
-        // Z2.
-        for j in j0..j1 {
-            let (prev, cur) = rest.split_at_mut((j - j0) * rows);
-            let xj = &mut cur[..rows];
-            for k in j0..j {
-                let t = l[j + k * n];
-                for (x, &y) in xj
-                    .iter_mut()
-                    .zip(&prev[(k - j0) * rows..(k - j0 + 1) * rows])
-                {
-                    *x -= y * t;
+        gemm_r(lanes, am, bm, block, rows, (rows, jb1 - jb), (0, jb), pack);
+        let mut j0 = jb;
+        while j0 < jb1 {
+            let j1 = (j0 + NR).min(jb1);
+            let (prev, rest) = block.split_at_mut((j0 - jb) * rows);
+            // Z1′: X[:, j0..j1] −= X[:, jb..j0] L[j0..j1, jb..j0]ᵀ.
+            let am = Mat {
+                data: prev,
+                off: 0,
+                ld: rows,
+            };
+            let bm = Mat {
+                data: l,
+                off: j0 + jb * n,
+                ld: n,
+            };
+            gemm_r(
+                lanes,
+                am,
+                bm,
+                rest,
+                rows,
+                (rows, j1 - j0),
+                (0, j0 - jb),
+                pack,
+            );
+            // Z2.
+            for j in j0..j1 {
+                let (tri, cur) = rest.split_at_mut((j - j0) * rows);
+                let xj = &mut cur[..rows];
+                for k in j0..j {
+                    let t = l[j + k * n];
+                    for (x, &y) in xj
+                        .iter_mut()
+                        .zip(&tri[(k - j0) * rows..(k - j0 + 1) * rows])
+                    {
+                        *x -= y * t;
+                    }
+                }
+                let d = l[j + j * n];
+                for x in xj {
+                    *x /= d;
                 }
             }
-            let d = l[j + j * n];
-            for x in xj {
-                *x /= d;
-            }
+            j0 = j1;
         }
-        j0 = j1;
+        jb = jb1;
     }
 }
 
@@ -536,7 +634,16 @@ mod tests {
             ld: n,
         };
         let mut got = c0.clone();
-        gemm_r(Portable, am, bm, &mut got.data, m, m, n, (0, kk));
+        gemm_r(
+            Portable,
+            am,
+            bm,
+            &mut got.data,
+            m,
+            (m, n),
+            (0, kk),
+            &mut Pack::default(),
+        );
         if !same(&got, &want) {
             return Err(format!("gemm portable {m}x{n}x{kk} seed {seed}"));
         }
@@ -550,7 +657,14 @@ mod tests {
         let mut want = s0.clone();
         loops::syrk_sub(&a, &mut want);
         let mut got = s0.clone();
-        syrk_y(Portable, &a.data, m, kk, &mut got.data);
+        syrk_y(
+            Portable,
+            &a.data,
+            m,
+            kk,
+            &mut got.data,
+            &mut Pack::default(),
+        );
         if !same(&got, &want) {
             return Err(format!("syrk portable {m}x{kk} seed {seed}"));
         }
@@ -571,7 +685,7 @@ mod tests {
         let mut want = c0.clone();
         loops::trsm_lower_t(&l, &mut want);
         let mut got = c0.clone();
-        trsm_z(Portable, &l.data, n, &mut got.data, m);
+        trsm_z(Portable, &l.data, n, &mut got.data, m, &mut Pack::default());
         if !same(&got, &want) {
             return Err(format!("trsm portable {m}x{n} seed {seed}"));
         }
@@ -611,6 +725,31 @@ mod tests {
         check(2 * GEMM_BLOCK_ROWS + 8, 12, GEMM_BLOCK_K, 12, 0).unwrap();
         check(300, 300, 33, 13, 0).unwrap();
         check(301, 98, 70, 14, 997).unwrap();
+    }
+
+    /// The comparison can tell a policy (b) kernel apart: the same loops
+    /// with the statement fused (`c − a·t` in one rounding) differ in some
+    /// bit from the loops on random blocks, so a kernel that fused — or
+    /// reordered — would fail the tests above.
+    #[test]
+    fn a_fused_statement_has_other_bits() {
+        let (m, n, kk) = (16, 8, 40);
+        let a = block(m, kk, 3, 0);
+        let b = block(n, kk, 4, 0);
+        let c0 = block(m, n, 5, 0);
+        let mut want = c0.clone();
+        loops::gemm_sub(&a, &b, &mut want);
+        let mut fused = c0.clone();
+        for j in 0..n {
+            for k in 0..kk {
+                let t = b.get(j, k);
+                for i in 0..m {
+                    let x = fused.get(i, j);
+                    fused.set(i, j, (-a.get(i, k)).mul_add(t, x));
+                }
+            }
+        }
+        assert!(!same(&fused, &want));
     }
 
     /// The machine's backend, printed for the log (`"avx2"` on an x86 with
