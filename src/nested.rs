@@ -204,8 +204,45 @@ use crate::{Pattern, Perm, SparseError};
 /// Algorithm N of Chapter 5.18. Our own implementation, deterministic.
 ///
 /// Every field is a policy knob; values out of range act as the nearest
-/// valid one (a `leaf_size` of `0` as `1`, a negative ratio as `0`).
+/// valid one (a `leaf_size` of `0` as `1`, a negative ratio as `0`). The
+/// struct is `#[non_exhaustive]` (knobs may be added): outside the crate,
+/// create it with [`NestedDissection::new`] (or `Default`) and then set
+/// the fields.
+///
+/// ```
+/// use xingo_sparse::{KktForm, KktSolver, NestedDissection, Ordering, OrderingTarget, Pattern,
+///                    SupernodalLdl};
+/// // The 5-point grid graph of 40 × 40, both triangles and the diagonal.
+/// let k = 40;
+/// let mut col_ptr = vec![0];
+/// let mut row_idx = Vec::new();
+/// for v in 0..k * k {
+///     let (r, c) = (v / k, v % k);
+///     let mut col = vec![v];
+///     if r > 0 { col.push(v - k) }
+///     if c > 0 { col.push(v - 1) }
+///     if c + 1 < k { col.push(v + 1) }
+///     if r + 1 < k { col.push(v + k) }
+///     col.sort_unstable();
+///     row_idx.extend(col.iter().map(|&i| i as u32));
+///     col_ptr.push(row_idx.len());
+/// }
+/// let g = Pattern::from_raw_parts(k * k, col_ptr, row_idx).unwrap();
+///
+/// let mut nd = NestedDissection::new();
+/// nd.leaf_size = 64; // a knob, set after construction
+/// let perm = nd.order(&g, OrderingTarget::Symmetric).unwrap();
+/// assert_eq!(perm.len(), k * k);
+/// assert_eq!(nd.name(), "nested-dissection");
+///
+/// // The KKT solvers take it where they take `Amd` (`analyze` accepts the
+/// // full symmetric pattern or its lower triangle).
+/// let solver = SupernodalLdl::<f64>::default();
+/// let sym = solver.analyze(&g, KktForm::NormalEquations, &nd).unwrap();
+/// assert!(sym.check_invariants().is_ok());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct NestedDissection {
     /// Vertices of degree above `max(16, dense · √n)` are ordered last
     /// (`None`: AMD's default `10`; negative: no dense detection).
@@ -246,6 +283,15 @@ pub struct NestedDissection {
 
 impl Default for NestedDissection {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NestedDissection {
+    /// The defaults (Chapter 5.18, "Defaults and their source"); the same
+    /// as [`Default::default`].
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             dense: None,
             leaf_size: 128,
