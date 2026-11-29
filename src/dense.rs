@@ -696,10 +696,14 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
 
 /// The smallest `n_r` of a block whose `f64` solves `NaiveDense` takes
 /// through the kernel path (step S0′ of Chapter 5.17) — a cost switch, not
-/// a numerical threshold (invariant (D5)): below it the gather and the
-/// scatter cost more than the loops. Chosen by a sweep of the whole solve
-/// on the KKT systems of the ten largest Netlib LPs (task NV4).
-const NAIVE_SOLVE_MIN_ROWS: usize = 16;
+/// a numerical threshold (invariant (D5)): below it the gather, the
+/// scatter and the dispatch cost more than the loops save. Measured in
+/// task NV4 (Xeon E5-2699 v4): one block's forward and backward solve
+/// through the hook takes 0.55–0.68× the loops at `24 × 8` and less from
+/// there on, but 0.80–1.39× at `n_r = 16` and 1.0–2.6× below; the whole
+/// solve of the KKT systems of the ten largest Netlib LPs is flat (within
+/// ±5 %) for thresholds from 1 to 128 and 1.2× slower without the hook.
+const NAIVE_SOLVE_MIN_ROWS: usize = 24;
 
 /// The loops of Algorithms G, S and T (`transpose = true`) for every `T`:
 /// the path of the extended types, and the reference that the `f64` path
