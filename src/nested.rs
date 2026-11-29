@@ -196,7 +196,7 @@ use crate::ordering::{
 };
 use crate::perm::idx32;
 use crate::qgraph::{self, Input};
-use crate::real::lt;
+use crate::real::{is_nan, lt};
 use crate::{Pattern, Perm, SparseError};
 
 /// Nested dissection (George 1973) with multilevel vertex separators
@@ -293,7 +293,7 @@ const SEP: u8 = 2;
 /// `⌊r · x⌋` for a ratio `r` (`0` when `r < 0` or NaN; saturating).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // r·x ≥ 0, saturating
 fn scaled(r: f64, x: usize) -> usize {
-    if lt(r, 0.0) {
+    if is_nan(r) || lt(r, 0.0) {
         return 0;
     }
     (r * count_f64(x)) as usize
@@ -1486,6 +1486,47 @@ mod tests {
             },
         );
         assert!(nd < amd && pure < amd, "amd {amd}, nd {nd}, pure {pure}");
+    }
+
+    /// End to end: the supernodal `LDLᵀ` analyzes, factorizes and solves
+    /// the 7-point Laplacian of a 20³ grid (plus the identity) in the
+    /// dissection order, with a residual as small as with AMD and less
+    /// fill.
+    #[test]
+    fn kkt_solver_takes_the_order() {
+        use crate::{CscMatrix, KktForm, KktSolver, Refinement, Regularization, SupernodalLdl};
+        let s = grid(3, 20, Some(20));
+        let n = s.n_cols();
+        let mut t = Vec::new();
+        for j in 0..n {
+            for &i in s.col(j) {
+                let i = i as usize;
+                if i >= j {
+                    let v = if i == j { 7.0 } else { -1.0 };
+                    t.push((crate::Row::from_usize(i), crate::Col::from_usize(j), v));
+                }
+            }
+        }
+        let k = CscMatrix::from_triplets(n, n, &t).unwrap();
+        let b: Vec<f64> = (0..n).map(|i| count_f64(i % 7) - 3.0).collect();
+        let solver = SupernodalLdl::<f64>::default();
+        let mut fills = Vec::new();
+        for o in [
+            &Amd::default() as &dyn Ordering,
+            &NestedDissection::default(),
+        ] {
+            let sym = solver
+                .analyze(&k.pattern(), KktForm::NormalEquations, o)
+                .unwrap();
+            let (num, _) = solver
+                .factorize(&sym, &k, Regularization::default())
+                .unwrap();
+            let mut x = vec![0.0; n];
+            let report = solver.solve_refined(&num, &k, &b, &mut x, Refinement::default());
+            assert!(report.converged && report.residual <= 1e-12, "{}", o.name());
+            fills.push(fill(&s, &o.order(&s, OrderingTarget::Symmetric).unwrap()));
+        }
+        assert!(fills[1] < fills[0], "{fills:?}");
     }
 
     /// The lists of a symmetric pattern as a unit-weight graph.
