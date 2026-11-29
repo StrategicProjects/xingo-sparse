@@ -26,8 +26,28 @@ version may change the public API.
   used to choose the defaults. Ordering time 5–40× `Amd`'s (CPU, measured
   on a loaded machine). The existing orderings are unchanged, bit for bit
   (1 120 permutations of 112 LPs compared).
+* Feature `simd` (off by default; provisional name): runs the `f64`
+  kernels of `NaiveDense` below on AVX2 when the processor has it,
+  selected at run time through `pulp` 0.22.3 (the version `faer` already
+  brings), in safe code. The results are the same bits as without it.
 
 ### Performance
+
+* `NaiveDense::{gemm_sub, syrk_sub, trsm_lower(…, true)}` on `f64` hold a
+  tile of the result in registers while the inner index runs, on packed
+  panels (Chapter 5.16.1; issue
+  [#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)). Each
+  entry receives the same multiplications and subtractions in the same
+  order (no fused multiply-add, no reordered sum), so the results are
+  **bit for bit** those of 0.6.0 on every target, with and without
+  `simd`; the factors of `SupernodalLdl<f64, NaiveDense>` do not change.
+  On the twenty KKT systems of the ten largest Netlib LPs (Xeon E5-2699
+  v4, shared server, 5 interleaved rounds), the numeric factorization
+  takes 0.76× the time of 0.6.0 with `simd` (geometric mean; 0.49–1.14,
+  dfl001 0.49–0.50) and 0.96× without it (SSE2); `SupernodalLdl<f64,
+  NaiveDense>` goes from 1.72× to 1.33× the time of `FaerLdl` on that
+  machine. Calls of fewer than 4 096 multiply-subtract pairs keep the
+  loops of 0.6.0.
 
 * `Amd` on a structurally symmetric pattern (the `L₀ + L₀ᵀ` that
   `SupernodalLdl` and `FaerLdl` hand it) copies the off-diagonal entries

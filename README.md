@@ -234,8 +234,12 @@ ones that can be closed have an issue.
    again.
 4. `SupernodalLdl<f64, NaiveDense>` (no dependency) factorizes the ten
    largest Netlib systems in 1.37× the time of `FaerLdl` (geometric
-   mean; worst 3.3×): the dense kernels are plain blocked loops
-   with no SIMD ([#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)). With `FaerDense` the ratio is 1.00×.
+   mean; worst 3.3×) on an Apple M2. Its `f64` kernels hold register
+   tiles on packed panels, with the same bits as plain loops, and with
+   the optional feature `simd` they run on AVX2: on a Xeon E5-2699 v4
+   the ratio goes from 1.72× to 1.33× (1.61× without the feature;
+   [#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)).
+   With `FaerDense` the ratio is 1.00×.
 5. `FaerLdl`'s count of bumped pivots is exact for the simplicial
    structure; for the supernodal one, negative-sign bumps are counted by
    value and may be overcounted (faer counts only the positive ones;
