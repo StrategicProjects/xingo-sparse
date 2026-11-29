@@ -662,7 +662,7 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
         "naive"
     }
 
-    /// [`NAIVE_SOLVE_MIN_ROWS`] for `T = f64` (Algorithms V′ and W′ of
+    /// `NAIVE_SOLVE_MIN_ROWS` (24, a private constant) for `T = f64` (Algorithms V′ and W′ of
     /// Chapter 5.16.1), `usize::MAX` — the loops — otherwise (invariant
     /// (D5)).
     fn solve_min_rows(&self) -> usize {
