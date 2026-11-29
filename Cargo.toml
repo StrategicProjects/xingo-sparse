@@ -33,12 +33,22 @@ all-features = true
 # `NaiveDense` only; the simplex side never uses faer (D10).
 default = ["faer"]
 faer = ["dep:faer"]
+# Task NV3 (provisional name, sparse #3): AVX2 kernels for the `f64` path
+# of `NaiveDense` (Chapter 5.16.1), selected at run time through `pulp`'s
+# safe dispatch; the same bits as without it. Without the feature (and on
+# targets other than x86) the same register-blocked kernels run on the
+# baseline vectors.
+simd = ["dep:pulp"]
 
 [dependencies]
 # 0.24.4: the latest stable release (2026-06-24), MSRV 1.84 <= ours (1.90).
 # No `rayon` (the factorizations run sequentially, `Par::Seq`: determinism),
 # no `rand`/`npy`.
 faer = { version = "0.24.4", optional = true, default-features = false, features = ["std", "sparse-linalg"] }
+
+# 0.22.3: the version `faer` 0.24.4 already brings (one copy in the tree);
+# only the x86 `V3` backend is used.
+pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3"], optional = true }
 
 [dev-dependencies]
 proptest = "1.6"

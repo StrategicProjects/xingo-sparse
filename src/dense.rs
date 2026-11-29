@@ -151,11 +151,19 @@
 //! down one column (contiguous: an `axpy` on the column of `C` with the
 //! column `k` of `A` scaled by `b_jk`), in blocks of [`GEMM_BLOCK_ROWS`]
 //! rows and [`GEMM_BLOCK_K`] columns of `A` so that the block of `A` in
-//! use stays in cache while every column of `C` passes over it. No SIMD
-//! and no `unsafe`: plain slices, which the compiler vectorizes. The
-//! additions still run over `k` in increasing order, so the result is
-//! deterministic; its rounding differs from the first edition's (the sum
-//! is accumulated into `c_ij` instead of formed apart and subtracted once).
+//! use stays in cache while every column of `C` passes over it. No
+//! `unsafe`: plain slices, which the compiler vectorizes. The additions
+//! still run over `k` in increasing order, so the result is deterministic;
+//! its rounding differs from the first edition's (the sum is accumulated
+//! into `c_ij` instead of formed apart and subtracted once).
+//!
+//! *The `f64` path (task NV3).* For `T = f64`, `gemm_sub`, `syrk_sub` and
+//! `trsm_lower(…, true)` of [`NaiveDense`] run the register-blocked
+//! kernels of Chapter 5.16.1 (four-lane tiles of `C` held in registers
+//! while `k` runs; AVX2 at run time with the feature `simd`), which return
+//! **the bits of these loops** on every target. The loops stay, for every
+//! other `T` and as the reference of the tests. `potrf`, `sytrf` and
+//! `trsm_lower(…, false)` are not on that path.
 //!
 //! ## Algorithms V, W (`solve_unit_lower`, `solve_unit_lower_t`; task L1.8)
 //! The two halves of a supernode's part in Algorithm S of Chapter 5.17,
@@ -594,20 +602,12 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             // all rows at once, column by column of B: column j of X is
             // (b_j − Σ_{k<j} l_jk x_k) / l_jj — contiguous axpys.
             assert_eq!(b.cols, n, "trsm_lower: B must have n columns");
-            for j in 0..n {
-                let (done, rest) = b.data.split_at_mut(j * rows);
-                let xj = &mut rest[..rows];
-                for k in 0..j {
-                    let t = l.get(j, k);
-                    for (x, &y) in xj.iter_mut().zip(&done[k * rows..(k + 1) * rows]) {
-                        *x -= y * t;
-                    }
-                }
-                let d = l.get(j, j);
-                for x in xj {
-                    *x = *x / d;
-                }
+            if let (Some(l), Some(b)) = (as_f64(l), as_f64_mut(b)) {
+                // Algorithm Z of Chapter 5.16.1: the same bits.
+                crate::dense_f64::trsm_lower_t(&l.data, n, &mut b.data, rows);
+                return;
             }
+            loops::trsm_lower_t(l, b);
         } else {
             // L X = B, column c of B: right-looking forward substitution,
             // the update of the rows below k contiguous.
@@ -637,6 +637,66 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             "gemm_sub: dimensions do not agree"
         );
         let (rows, kk) = (a.rows, a.cols);
+        if let (Some(a), Some(b), Some(c)) = (as_f64(a), as_f64(b), as_f64_mut(c)) {
+            // Algorithm R of Chapter 5.16.1: the same bits.
+            crate::dense_f64::gemm_sub(&a.data, (rows, kk), &b.data, b.rows, &mut c.data);
+            return;
+        }
+        loops::gemm_sub(a, b, c);
+    }
+
+    fn syrk_sub(&self, a: &DenseBlock<T>, c: &mut DenseBlock<T>) {
+        let n = c.square().expect("syrk_sub: C must be square");
+        assert!(
+            a.is_consistent() && a.rows == n,
+            "syrk_sub: dimensions do not agree"
+        );
+        let kk = a.cols;
+        if let (Some(a), Some(c)) = (as_f64(a), as_f64_mut(c)) {
+            // Algorithm Y of Chapter 5.16.1: the same bits.
+            crate::dense_f64::syrk_sub(&a.data, (n, kk), &mut c.data);
+            return;
+        }
+        loops::syrk_sub(a, c);
+    }
+
+    fn name(&self) -> &'static str {
+        "naive"
+    }
+}
+
+/// The loops of Algorithms G, S and T (`transpose = true`) for every `T`:
+/// the path of the extended types, and the reference that the `f64` path
+/// of Chapter 5.16.1 equals bit for bit (its invariant (N1)). Dimensions
+/// are checked by the callers.
+pub(crate) mod loops {
+    use super::{DenseBlock, GEMM_BLOCK_K, GEMM_BLOCK_ROWS};
+    use crate::real::Real;
+
+    /// `X Lᵀ = B`: row i of X solves L xᵢ = bᵢ (forward substitution), all
+    /// rows at once, column by column of B: column j of X is (b_j −
+    /// Σ_{k<j} l_jk x_k) / l_jj — contiguous axpys.
+    pub(crate) fn trsm_lower_t<T: Real>(l: &DenseBlock<T>, b: &mut DenseBlock<T>) {
+        let (n, rows) = (l.rows, b.rows);
+        for j in 0..n {
+            let (done, rest) = b.data.split_at_mut(j * rows);
+            let xj = &mut rest[..rows];
+            for k in 0..j {
+                let t = l.get(j, k);
+                for (x, &y) in xj.iter_mut().zip(&done[k * rows..(k + 1) * rows]) {
+                    *x -= y * t;
+                }
+            }
+            let d = l.get(j, j);
+            for x in xj {
+                *x = *x / d;
+            }
+        }
+    }
+
+    /// `C ← C − A Bᵀ`, blocked contiguous axpys.
+    pub(crate) fn gemm_sub<T: Real>(a: &DenseBlock<T>, b: &DenseBlock<T>, c: &mut DenseBlock<T>) {
+        let (rows, kk) = (a.rows, a.cols);
         let mut i0 = 0;
         while i0 < rows {
             let i1 = (i0 + GEMM_BLOCK_ROWS).min(rows);
@@ -659,13 +719,9 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
         }
     }
 
-    fn syrk_sub(&self, a: &DenseBlock<T>, c: &mut DenseBlock<T>) {
-        let n = c.square().expect("syrk_sub: C must be square");
-        assert!(
-            a.is_consistent() && a.rows == n,
-            "syrk_sub: dimensions do not agree"
-        );
-        let kk = a.cols;
+    /// `C ← C − A Aᵀ`, lower triangle, blocked contiguous axpys.
+    pub(crate) fn syrk_sub<T: Real>(a: &DenseBlock<T>, c: &mut DenseBlock<T>) {
+        let (n, kk) = (c.rows, a.cols);
         let mut k0 = 0;
         while k0 < kk {
             let k1 = (k0 + GEMM_BLOCK_K).min(kk);
@@ -682,10 +738,17 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             k0 = k1;
         }
     }
+}
 
-    fn name(&self) -> &'static str {
-        "naive"
-    }
+/// `a` as a block of `f64`, if `T` is `f64` (the dispatch of Chapter
+/// 5.16.1; `Real: 'static`).
+fn as_f64<T: Real>(a: &DenseBlock<T>) -> Option<&DenseBlock<f64>> {
+    (a as &dyn core::any::Any).downcast_ref()
+}
+
+/// As [`as_f64`], mutable.
+fn as_f64_mut<T: Real>(a: &mut DenseBlock<T>) -> Option<&mut DenseBlock<f64>> {
+    (a as &mut dyn core::any::Any).downcast_mut()
 }
 
 /// The inertia of the block diagonal `B` stored by `sytrf`.

@@ -250,6 +250,7 @@ pub mod compressed;
 pub mod csc;
 pub mod csr;
 pub mod dense;
+mod dense_f64;
 pub mod error;
 pub mod factor;
 #[cfg(feature = "faer")]
