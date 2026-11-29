@@ -26,6 +26,9 @@
 //! *tile* of `C`.
 //!
 //! ## Algorithm R (register-blocked `C ← C − A Bᵀ`; `m × n`, inner `K`)
+//! R0. \[Small.\] With fewer than `SMALL_WORK` multiply-subtract pairs
+//!     (`m·n·K`; for Algorithms Y and Z the pairs of the triangle), run the
+//!     loop of Chapter 5.16 instead (the same bits, by (N1)).
 //! R1. \[Cache blocks.\] For row blocks `[i₀, i₁)` of
 //!     [`GEMM_BLOCK_ROWS`](crate::dense::GEMM_BLOCK_ROWS) rows and, inside,
 //!     `k` blocks `[k₀, k₁)` of [`GEMM_BLOCK_K`](crate::dense::GEMM_BLOCK_K)
@@ -129,6 +132,18 @@ const NR: usize = 4;
 /// Columns of `C` per diagonal block of Algorithm Y (a cost choice: the
 /// triangles of the tiles run in scalar code).
 const SYRK_BLOCK: usize = 64;
+/// Below this many multiply-subtract pairs a call runs the loops of
+/// Chapter 5.16 directly (step R0; a cost choice: the packing and the
+/// dispatch cost more than they save on a block this small).
+const SMALL_WORK: usize = 4096;
+
+/// Step R0: whether a call with `work` multiply-subtract pairs takes the
+/// register-blocked path (otherwise the loops of Chapter 5.16 run; the
+/// bits are the same either way).
+pub(crate) fn worth(work: usize) -> bool {
+    work >= SMALL_WORK
+}
+
 /// Columns of `X` per block of Algorithm Z (a cost choice: the part of a
 /// block above its own columns runs on narrow tiles).
 const TRSM_BLOCK: usize = 16;
@@ -246,6 +261,18 @@ struct Pack {
     a: Vec<f64>,
     /// `B[j₀..j₀+NR, k₀..k₁]`: step `k` at `(k − k₀)·NR`.
     b: Vec<f64>,
+}
+
+impl Pack {
+    /// Room for the blocks of an `m`-row operand with inner dimension
+    /// `kk`, allocated once per kernel call.
+    fn new(m: usize, kk: usize) -> Self {
+        let kc = kk.min(GEMM_BLOCK_K);
+        Self {
+            a: Vec::with_capacity(m.min(GEMM_BLOCK_ROWS) * kc),
+            b: Vec::with_capacity(NR * kc),
+        }
+    }
 }
 
 /// Step R2 on the tile at `C[ci + i, j]` (`i < MR`, `j < NR`) from a
@@ -370,14 +397,14 @@ pub(crate) fn gemm_sub(a: &[f64], (m, kk): (usize, usize), b: &[f64], n: usize, 
         off: 0,
         ld: n,
     };
-    let pack = &mut Pack::default();
+    let pack = &mut Pack::new(m, kk);
     dispatch!(|lanes| gemm_r(lanes, a, b, c, m, (m, n), (0, kk), pack));
 }
 
 /// `C ← C − A Aᵀ` (lower triangle of the `n × n` `C`) on `f64` (Algorithm
 /// Y); dimensions checked by the caller.
 pub(crate) fn syrk_sub(a: &[f64], (n, kk): (usize, usize), c: &mut [f64]) {
-    let pack = &mut Pack::default();
+    let pack = &mut Pack::new(n, kk);
     dispatch!(|lanes| syrk_y(lanes, a, n, kk, c, pack));
 }
 
@@ -464,7 +491,7 @@ fn lower_edge(a: &[f64], n: usize, c: &mut [f64], c0: usize, c1: usize, (k0, k1)
 /// `X Lᵀ = B` in place (Algorithm Z): `B` is `rows × n`, `L` is `n × n`
 /// non-unit lower triangular; dimensions checked by the caller.
 pub(crate) fn trsm_lower_t(l: &[f64], n: usize, b: &mut [f64], rows: usize) {
-    let pack = &mut Pack::default();
+    let pack = &mut Pack::new(rows, n);
     dispatch!(|lanes| trsm_z(lanes, l, n, b, rows, pack));
 }
 
@@ -648,6 +675,14 @@ mod tests {
             return Err(format!("gemm portable {m}x{n}x{kk} seed {seed}"));
         }
         let mut got = c0.clone();
+        gemm_sub(&a.data, (m, kk), &b.data, n, &mut got.data);
+        if !same(&got, &want) {
+            return Err(format!(
+                "gemm dispatched {} {m}x{n}x{kk} seed {seed}",
+                backend()
+            ));
+        }
+        let mut got = c0.clone();
         NaiveDense.gemm_sub(&a, &b, &mut got);
         if !same(&got, &want) {
             return Err(format!("gemm {} {m}x{n}x{kk} seed {seed}", backend()));
@@ -669,6 +704,14 @@ mod tests {
             return Err(format!("syrk portable {m}x{kk} seed {seed}"));
         }
         let mut got = s0.clone();
+        syrk_sub(&a.data, (m, kk), &mut got.data);
+        if !same(&got, &want) {
+            return Err(format!(
+                "syrk dispatched {} {m}x{kk} seed {seed}",
+                backend()
+            ));
+        }
+        let mut got = s0.clone();
         NaiveDense.syrk_sub(&a, &mut got);
         if !same(&got, &want) {
             return Err(format!("syrk {} {m}x{kk} seed {seed}", backend()));
@@ -688,6 +731,11 @@ mod tests {
         trsm_z(Portable, &l.data, n, &mut got.data, m, &mut Pack::default());
         if !same(&got, &want) {
             return Err(format!("trsm portable {m}x{n} seed {seed}"));
+        }
+        let mut got = c0.clone();
+        trsm_lower_t(&l.data, n, &mut got.data, m);
+        if !same(&got, &want) {
+            return Err(format!("trsm dispatched {} {m}x{n} seed {seed}", backend()));
         }
         let mut got = c0.clone();
         NaiveDense.trsm_lower(&l, &mut got, true);

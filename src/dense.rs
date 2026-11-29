@@ -602,7 +602,9 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             // all rows at once, column by column of B: column j of X is
             // (b_j − Σ_{k<j} l_jk x_k) / l_jj — contiguous axpys.
             assert_eq!(b.cols, n, "trsm_lower: B must have n columns");
-            if let (Some(l), Some(b)) = (as_f64(l), as_f64_mut(b)) {
+            if let (Some(l), Some(b)) = (as_f64(l), as_f64_mut(b))
+                && crate::dense_f64::worth(rows * n * n / 2)
+            {
                 // Algorithm Z of Chapter 5.16.1: the same bits.
                 crate::dense_f64::trsm_lower_t(&l.data, n, &mut b.data, rows);
                 return;
@@ -637,7 +639,9 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             "gemm_sub: dimensions do not agree"
         );
         let (rows, kk) = (a.rows, a.cols);
-        if let (Some(a), Some(b), Some(c)) = (as_f64(a), as_f64(b), as_f64_mut(c)) {
+        if let (Some(a), Some(b), Some(c)) = (as_f64(a), as_f64(b), as_f64_mut(c))
+            && crate::dense_f64::worth(rows * b.rows * kk)
+        {
             // Algorithm R of Chapter 5.16.1: the same bits.
             crate::dense_f64::gemm_sub(&a.data, (rows, kk), &b.data, b.rows, &mut c.data);
             return;
@@ -652,7 +656,9 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             "syrk_sub: dimensions do not agree"
         );
         let kk = a.cols;
-        if let (Some(a), Some(c)) = (as_f64(a), as_f64_mut(c)) {
+        if let (Some(a), Some(c)) = (as_f64(a), as_f64_mut(c))
+            && crate::dense_f64::worth(n * n * kk / 2)
+        {
             // Algorithm Y of Chapter 5.16.1: the same bits.
             crate::dense_f64::syrk_sub(&a.data, (n, kk), &mut c.data);
             return;
