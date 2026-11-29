@@ -26,10 +26,12 @@ version may change the public API.
   used to choose the defaults. Ordering time 5–40× `Amd`'s (CPU, measured
   on a loaded machine). The existing orderings are unchanged, bit for bit
   (1 120 permutations of 112 LPs compared).
-* Feature `simd` (off by default; provisional name): runs the `f64`
-  kernels of `NaiveDense` below on AVX2 when the processor has it,
-  selected at run time through `pulp` 0.22.3 (the version `faer` already
-  brings), in safe code. The results are the same bits as without it.
+* Feature `simd`, **on by default**: runs the `f64` kernels of
+  `NaiveDense` below on AVX2 when the processor has it, selected at run
+  time through `pulp` 0.22.3 (the version `faer` already brings, so the
+  default build gains no crate), in safe code. The results are the same
+  bits as without it. `default-features = false` still builds with no
+  dependency.
 
 ### Performance
 

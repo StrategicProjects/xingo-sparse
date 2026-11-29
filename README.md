@@ -150,7 +150,13 @@ The three programs in [`examples/`](examples/) run these end to end
   (pure Rust, MIT; no `rayon`: the factorizations run sequentially and the
   results do not depend on threads) for the KKT backend `FaerLdl` and the
   dense kernel `FaerDense`.
-* Without it (`default-features = false`) the crate has no dependency at
+* `simd` (default) — brings in [pulp](https://crates.io/crates/pulp) 0.22
+  (pure Rust, MIT; the version faer already uses) so that the `f64`
+  kernels of `NaiveDense` run on AVX2 when the processor has it, chosen at
+  run time, in safe code. The results are the same bits as without it;
+  without it (and on other processors) the same kernels run on the
+  baseline vectors of the target.
+* Without both (`default-features = false`) the crate has no dependency at
   all: the containers, the LU with its updates and solves, the orderings,
   the scaling, the `KktSolver` trait with its regularization and
   refinement, the own backend `SupernodalLdl` on the reference dense
@@ -234,11 +240,12 @@ ones that can be closed have an issue.
    again.
 4. `SupernodalLdl<f64, NaiveDense>` (no dependency) factorizes the ten
    largest Netlib systems in 1.37× the time of `FaerLdl` (geometric
-   mean; worst 3.3×) on an Apple M2. Its `f64` kernels hold register
-   tiles on packed panels, with the same bits as plain loops, and with
-   the optional feature `simd` they run on AVX2: on a Xeon E5-2699 v4
-   the ratio goes from 1.72× to 1.33× (1.61× without the feature;
-   [#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)).
+   mean; worst 3.3×) on an Apple M2 with 0.6.0. The unreleased version
+   holds register tiles on packed panels in its `f64` kernels, with the
+   same bits as plain loops, and with the default feature `simd` runs
+   them on AVX2: on a Xeon E5-2699 v4 the ratio goes from 1.72× to 1.33×
+   (1.61× without `simd`); not yet measured on NEON
+   ([#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)).
    With `FaerDense` the ratio is 1.00×.
 5. `FaerLdl`'s count of bumped pivots is exact for the simplicial
    structure; for the supernodal one, negative-sign bumps are counted by
@@ -267,8 +274,8 @@ ones that can be closed have an issue.
 * **Read, not copied.** HiGHS (`HFactor`, `HVector`), SuiteSparse (AMD,
   COLAMD, CHOLMOD) and faer were studied as references and oracles; the
   code here is written from the papers. No GPL or LGPL code is used or
-  linked; faer (MIT) is the only dependency, and only with the `faer`
-  feature.
+  linked; faer (MIT) and pulp (MIT) are the only dependencies, and only
+  with the `faer` and `simd` features.
 * **Deterministic.** Same input, same options ⇒ same result, bit for bit:
   no hashing, no threads, no allocation-order dependence anywhere in the
   numerical paths.

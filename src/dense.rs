@@ -160,7 +160,8 @@
 //! *The `f64` path (task NV3).* For `T = f64`, `gemm_sub`, `syrk_sub` and
 //! `trsm_lower(…, true)` of [`NaiveDense`] run the register-blocked
 //! kernels of Chapter 5.16.1 (four-lane tiles of `C` held in registers
-//! while `k` runs; AVX2 at run time with the feature `simd`), which return
+//! while `k` runs; AVX2 at run time with the feature `simd`, on by
+//! default), which return
 //! **the bits of these loops** on every target. The loops stay, for every
 //! other `T` and as the reference of the tests. `potrf`, `sytrf` and
 //! `trsm_lower(…, false)` are not on that path.

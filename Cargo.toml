@@ -31,13 +31,13 @@ all-features = true
 # faer (pure Rust, MIT) backs the KKT solver `FaerLdl` and the dense kernels
 # `FaerDense` (contract Q4: on by default). Without it the crate builds with
 # `NaiveDense` only; the simplex side never uses faer (D10).
-default = ["faer"]
+default = ["faer", "simd"]
 faer = ["dep:faer"]
-# Task NV3 (provisional name, sparse #3): AVX2 kernels for the `f64` path
-# of `NaiveDense` (Chapter 5.16.1), selected at run time through `pulp`'s
-# safe dispatch; the same bits as without it. Without the feature (and on
-# targets other than x86) the same register-blocked kernels run on the
-# baseline vectors.
+# simd (task NV3, sparse #3; on by default): AVX2 kernels for the `f64`
+# path of `NaiveDense` (Chapter 5.16.1), selected at run time through
+# `pulp`'s safe dispatch; the same bits as without it. Without the feature
+# (and on targets other than x86) the same register-blocked kernels run on
+# the baseline vectors.
 simd = ["dep:pulp"]
 
 [dependencies]

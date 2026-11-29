@@ -193,7 +193,9 @@
 //!   [`ConditionEstimate`] (Algorithm H, issue #1);
 //! * §5.15 `faer_ldl` (feature `faer`) — [`FaerLdl`] (Algorithms A, N, S);
 //! * §5.16 [`dense`] — [`DenseKernel`], [`NaiveDense`], `FaerDense`
-//!   (Algorithms P, B, T, G, S);
+//!   (Algorithms P, B, T, G, S); §5.16.1 (private) — the register-blocked
+//!   `f64` kernels of `NaiveDense` (Algorithms R, Y, Z; feature `simd` for
+//!   AVX2; issue #3);
 //! * §5.17 [`supernodal`] — [`SupernodalLdl`], our own supernodal `LDLᵀ`
 //!   (Algorithms A, N, U, D, S);
 //! * §5.18 [`nested`] — [`NestedDissection`], nested dissection with
@@ -231,7 +233,8 @@
 //! `// SAFETY:` comments, Miri where executable). This edition, like the
 //! first, uses none; optimized kernels wait for measurements (task P1.10).
 //! The `faer` feature (L1.5) brings faer's own `unsafe` kernels in as a
-//! dependency; the code of this crate stays free of `unsafe`.
+//! dependency, and the `simd` feature (NV3) `pulp`'s safe run-time
+//! dispatch; the code of this crate stays free of `unsafe`.
 //!
 //! ## References
 //! Suhl & Suhl (1990); Forrest & Tomlin (1972); Maros, *Computational

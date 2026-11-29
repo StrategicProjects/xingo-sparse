@@ -91,7 +91,7 @@
 //! `Portable` (`[f64; 4]` in plain code, always compiled; the compiler
 //! maps it to the vectors of the target's baseline — two SSE2 registers on
 //! x86_64, two NEON registers on `aarch64`) and, with the feature `simd`
-//! (provisional name), `X4` on `pulp::x86::V3` (one AVX2 register),
+//! (on by default), `X4` on `pulp::x86::V3` (one AVX2 register),
 //! selected at run time. `X4::sub_mul` is `pulp`'s `mul_f64s` followed by
 //! `sub_f64s`; `pulp`'s fused `mul_add_*` is not used. Everything
 //! evaluated inside `pulp`'s `vectorize` is `#[inline(always)]` and is
