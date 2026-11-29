@@ -5,7 +5,14 @@ All notable changes to `xingo-sparse` are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/); before 1.0, a minor
 version may change the public API.
 
-## [Unreleased]
+## [0.6.1] — 2026-11-29
+
+An own nested-dissection ordering, register-tiled `f64` kernels for
+`NaiveDense` (factorization and supernode solves) with optional AVX2
+through the new default feature `simd`, and a faster `Amd` on symmetric
+input. Every result of 0.6.0 is unchanged bit for bit (see
+"Compatibility"); no public item is removed or changed, so this is a patch
+release of the 0.6 line: code that builds with 0.6.0 builds with 0.6.1.
 
 ### Added
 
@@ -19,60 +26,107 @@ version may change the public API.
   keeps the AMD of a dissected subgraph when that fills less. Deterministic,
   no `unsafe`; every threshold is a public field (`#[non_exhaustive]`;
   create it with `NestedDissection::new()` or `Default`).
-* Fill (`nnz(L)`) against our `Amd`: 0.594× on pds-20's normal equations
-  (symbolic flops 0.313×); 0.877× over 40 KKT systems (ten largest Netlib,
-  five Kennington, five MIPLIB 2017 root LPs, augmented and normal) and 7
-  2D/3D grids, geometric mean, none above 1.0×; 0.924× on the 29 cases not
-  used to choose the defaults. Ordering time 5–40× `Amd`'s (CPU, measured
-  on a loaded machine). The existing orderings are unchanged, bit for bit
-  (1 120 permutations of 112 LPs compared).
-* Feature `simd`, **on by default**: runs the `f64` kernels of
-  `NaiveDense` below on AVX2 when the processor has it, selected at run
-  time through `pulp` 0.22.3 (the version `faer` already brings, so the
-  default build gains no crate), in safe code. The results are the same
-  bits as without it. `default-features = false` still builds with no
-  dependency.
+  Fill (`nnz(L)`, an exact count) against our `Amd`: 0.594× on pds-20's
+  normal equations (symbolic flops 0.313×); 0.877× over 40 KKT systems
+  (ten largest Netlib, five Kennington, five MIPLIB 2017 root LPs,
+  augmented and normal) and 7 2D/3D grids, geometric mean, none above
+  1.0×; 0.924× on the 29 cases not used to choose the defaults. Ordering
+  time 5–40× `Amd`'s (CPU, measured on a loaded machine; not optimized).
+  Not yet measured inside an interior-point method.
+* Feature `simd`, **on by default** (`default = ["faer", "simd"]`), and the
+  optional dependency [`pulp`](https://crates.io/crates/pulp) 0.22.3 (MIT,
+  `default-features = false`, features `std` and `x86-v3`) behind it: on
+  x86_64 the `f64` kernels of `NaiveDense` below run on AVX2 when the
+  processor has it, chosen at run time through `pulp`'s safe dispatch. It
+  is the version `faer` 0.24.4 already brings, so the default build gains
+  no crate. On aarch64 (NEON is the baseline there) and on every other
+  target the feature changes no code. The results are the same bits with
+  and without it.
 
 ### Performance
 
 * `NaiveDense::{gemm_sub, syrk_sub, trsm_lower(…, true)}` on `f64` hold a
   tile of the result in registers while the inner index runs, on packed
-  panels (Chapter 5.16.1; issue
+  panels (Algorithms R, Y, Z of Chapter 5.16.1; issue
   [#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)). Each
   entry receives the same multiplications and subtractions in the same
-  order (no fused multiply-add, no reordered sum), so the results are
-  **bit for bit** those of 0.6.0 on every target, with and without
-  `simd`; the factors of `SupernodalLdl<f64, NaiveDense>` do not change.
-  On the twenty KKT systems of the ten largest Netlib LPs (Xeon E5-2699
-  v4, shared server, 5 interleaved rounds), the numeric factorization
-  takes 0.76× the time of 0.6.0 with `simd` (geometric mean; 0.49–1.14,
-  dfl001 0.49–0.50) and 0.96× without it (SSE2); `SupernodalLdl<f64,
-  NaiveDense>` goes from 1.72× to 1.33× the time of `FaerLdl` on that
-  machine. Calls of fewer than 4 096 multiply-subtract pairs keep the
-  loops of 0.6.0.
+  order (no fused multiply-add, no reordered sum), so the factors of
+  `SupernodalLdl<f64, NaiveDense>` do not change. Calls of fewer than
+  4 096 multiply-subtract pairs keep the loops of 0.6.0. Numeric
+  factorization of the twenty KKT systems (augmented and normal) of the
+  ten largest Netlib LPs, geometric mean of the time over 0.6.0's:
+
+  | machine | without `simd` | with `simd` | `SupernodalLdl<f64, NaiveDense>` / `FaerLdl`, 0.6.0 → 0.6.1 |
+  |---|---|---|---|
+  | Xeon E5-2699 v4, AVX2 (shared server, 5 interleaved rounds) | 0.96× (0.81–1.36) | 0.76× (0.49–1.14) | 1.72× → 1.61× without, 1.33× with |
+  | Apple M2 Pro, NEON (load-gated, 3 interleaved rounds) | 0.86× (0.63–1.01) | 0.87× (0.65–1.03) | 1.40× → 1.23× |
+
+  On the Xeon the ratios above 1 with `simd` are on systems of at most
+  20 ms whose ranges overlap 0.6.0's; the largest (dfl001) take 0.49–0.50×.
+  On the M2 the worst is 1.03× (fit2p augmented, 3 ms).
 * The solves of `SupernodalLdl<f64, NaiveDense>` take the kernel path
   (step S0′ of Chapter 5.17) for supernodes of at least 24 rows:
   `NaiveDense` now overrides `solve_unit_lower` and `solve_unit_lower_t`
   for `f64` with Algorithms V′ and W′ (Chapter 5.16.1: four columns at a
   time, the quad of the solution loaded once for the four, AVX2 with
   `simd`), and its `solve_min_rows` is 24 for `f64` (still `usize::MAX`
-  for every other scalar type). Same bits as 0.6.0: the solutions and the
-  factors of the twenty systems below hash the same. One solve (forward
-  and backward) of the twenty KKT systems of the ten largest Netlib LPs
-  takes 0.80× the time of 0.6.0 with `simd` (geometric mean; 0.49–1.13)
-  and 0.86× without it (0.53–1.20), 0.69× the time of `FaerLdl`'s solve
-  (Xeon E5-2699 v4, shared server, 5 interleaved rounds). The threshold
-  is a cost switch, chosen on a per-block probe and a sweep of the whole
-  solve (flat from 1 to 128 rows).
+  for every other scalar type, so double-double keeps its path). The
+  threshold is a cost switch, chosen on a per-block probe and a sweep of
+  the whole solve (flat from 1 to 128 rows). One solve (forward and
+  backward) of the same twenty systems, geometric mean of the time over
+  0.6.0's:
 
+  | machine | without `simd` | with `simd` | over `FaerLdl`'s solve, 0.6.0 → 0.6.1 |
+  |---|---|---|---|
+  | Xeon E5-2699 v4, AVX2 (shared server, 5 interleaved rounds) | 0.86× (0.53–1.20) | 0.80× (0.49–1.13) | 0.85× → 0.69× with `simd` |
+  | Apple M2 Pro, NEON (load-gated, 3 interleaved rounds) | 0.77× (0.49–0.94) | 0.78× (0.50–0.98) | 1.11× → 0.87× |
+
+  Slower than 0.6.0, on the Xeon only: without `simd`, fit2p augmented
+  (1.20×) and fit2d augmented (1.19×), with disjoint ranges; with `simd`,
+  fit2d augmented in an independent check (0.69–0.78 → 0.80–0.84 ms,
+  about 1.1×). Without `simd` the cause is their supernodes of few
+  columns and at least 24 rows, which pay the dispatch without gaining on
+  SSE2; a criterion on the columns would change the `DenseKernel` trait
+  and was not made. On the M2 no
+  system is slower (fit2d augmented 0.93×).
 * `Amd` on a structurally symmetric pattern (the `L₀ + L₀ᵀ` that
   `SupernodalLdl` and `FaerLdl` hand it) copies the off-diagonal entries
   instead of merging `S` with `Sᵀ` (step A1′ of Chapter 5.10; issue
-  [#4](https://github.com/StrategicProjects/xingo-sparse/issues/4)). The
-  permutations are the same, bit for bit (every AMD, SYMAMD and COLAMD
-  ordering of the 93 Netlib and 14 Kennington LPs compared). On the twenty
-  KKT patterns of the ten largest Netlib LPs: 0.93× the time (geometric
-  mean; 0.67–1.00), 1.16× faer's AMD instead of 1.25× (Apple M2 Pro).
+  [#4](https://github.com/StrategicProjects/xingo-sparse/issues/4)). On
+  the twenty KKT patterns of the ten largest Netlib LPs: 0.93× the time
+  (geometric mean; 0.67–1.00), 1.16× faer's AMD instead of 1.25× (Apple
+  M2 Pro, 6 interleaved rounds).
+
+### Compatibility
+
+* **The same bits as 0.6.0.** The permutations of every AMD, SYMAMD and
+  COLAMD ordering of the 93 Netlib and 14 Kennington LPs (1 070 compared
+  after the `Amd` change, 1 120 after `NestedDissection`), the factors and
+  the solutions of `SupernodalLdl<f64, NaiveDense>` on the twenty systems
+  above (hashed in every round, with and without `simd`, on x86_64 and on
+  aarch64), and the outputs of the kernels (unit tests against the loops
+  of 0.6.0, bit for bit, special values included) are those of 0.6.0.
+  Only the time changes.
+* **`default-features = false`** (how the Xingó solver, `xingo-extprec`
+  and `xingo-statla` ask for this crate) still has no dependency at all.
+  It gets the register-tiled kernels and the new solves on the baseline
+  vectors of the target (SSE2 on x86_64, NEON on aarch64), with the same
+  bits; only AVX2 needs `simd`. To keep `faer` without `pulp`, ask for
+  `default-features = false, features = ["faer"]`.
+* With the default features, `pulp` is a direct dependency now; it was
+  already in the tree through `faer` (the same 0.22.3), and it builds on
+  the MSRV, Rust 1.90.
+* Behaviour that changes without changing a result: `NaiveDense` now
+  overrides the provided methods `solve_unit_lower`, `solve_unit_lower_t`
+  and `solve_min_rows` of `DenseKernel` (the trait is unchanged), and its
+  `solve_min_rows()` returns 24 for `f64` instead of `usize::MAX`.
+
+### Not measured
+
+* The Xeon is a shared server (load 2.5–4.2 during the runs, gated below
+  3 before each); an idle x86_64 was not measured.
+* `NestedDissection` inside an interior-point method, and its ordering
+  time on an idle machine.
 
 ## [0.6.0] — 2026-11-27
 
@@ -517,6 +571,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.6.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.1
 [0.6.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.0
 [0.5.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.5.0
 [0.4.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.4.1

@@ -144,9 +144,13 @@
 //!   matrix; the regularized path untouched bit for bit. [`NaiveDense`]
 //!   with contiguous blocked loops (§5.16). Measured and not adopted:
 //!   nested dissection (our AMD's fill is 0.97× METIS's on average), a strided `DenseKernel`, `PANEL = 64`.
-//! * **ND5** (unreleased; issue #5) — [`NestedDissection`] (§5.18), the
+//! * **ND5** (0.6.1; issue #5) — [`NestedDissection`] (§5.18), the
 //!   nested dissection that L1.6b measured against METIS and left out,
 //!   now our own and opt-in: no default changes.
+//! * **NV3, NV4** (0.6.1; issue #3) — register-tiled `f64` kernels of
+//!   [`NaiveDense`] for the factorization and the supernode solves
+//!   (§5.16.1), AVX2 with the default feature `simd`; the same bits as the
+//!   loops of 0.6.0.
 //!
 //! ## Purpose (the first edition, unchanged)
 //! The revised simplex method (Chapter 6) works with the basis matrix `B`

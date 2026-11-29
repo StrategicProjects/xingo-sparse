@@ -66,8 +66,7 @@ heading[1] = ColumnRef::Structural(Col(2));
 and `Colamd` (Davis, Gilbert, Larimore & Ng 2004) behind the `Ordering`
 trait, on a value-free `Pattern`; `Pattern::cholesky_nnz` counts the fill an
 ordering yields. Fill within 1.05× of SuiteSparse's on Netlib and
-Harwell–Boeing (331 comparisons, worst 1.029×). Since the unreleased
-version, also our own `NestedDissection` (George 1973; multilevel vertex
+Harwell–Boeing (331 comparisons, worst 1.029×). Since 0.6.1, also our own `NestedDissection` (George 1973; multilevel vertex
 separators after Karypis & Kumar 1998, AMD on the small subgraphs, and a
 guard that keeps AMD on a subgraph where it fills less): opt-in, passed
 where `Amd` is. On pds-20's normal equations its `nnz(L)` is 0.594× our
@@ -155,7 +154,10 @@ The three programs in [`examples/`](examples/) run these end to end
   kernels of `NaiveDense` run on AVX2 when the processor has it, chosen at
   run time, in safe code. The results are the same bits as without it;
   without it (and on other processors) the same kernels run on the
-  baseline vectors of the target.
+  baseline vectors of the target (SSE2 on x86_64; on aarch64 NEON is the
+  baseline, and the feature changes no code). New in 0.6.1: on the Xeon
+  of "Known limitations" the factorization takes 0.76× the time of 0.6.0
+  with it and 0.96× without it (geometric means).
 * Without both (`default-features = false`) the crate has no dependency at
   all: the containers, the LU with its updates and solves, the orderings,
   the scaling, the `KktSolver` trait with its regularization and
@@ -222,7 +224,7 @@ ones that can be closed have an issue.
    running interior-point method will review `ρ, δ`.
 3. Our `Amd` takes about 1.16× the time of faer's AMD (geometric mean on the
    twenty KKT patterns of the ten largest Netlib LPs, 1.25× before the
-   symmetric-input shortcut of the unreleased version), with the same fill
+   symmetric-input shortcut of 0.6.1), with the same fill
    ([#4](https://github.com/StrategicProjects/xingo-sparse/issues/4)): the
    scans of the quotient graph visit as many entries as faer's, and the
    largest known part of what is left is the bounds checks of their
@@ -232,22 +234,26 @@ ones that can be closed have an issue.
    0.97× on average over 40 KKT systems, from 0.43× to 1.63× (pds-20's
    normal equations), the ratios recorded in
    [#5](https://github.com/StrategicProjects/xingo-sparse/issues/5). For
-   such systems the unreleased version adds our own `NestedDissection`
+   such systems 0.6.1 adds our own `NestedDissection`
    (0.594× our AMD's fill on pds-20's normal equations); it orders in
    5–40× the CPU time of `Amd`, its defaults were chosen on 18 of the 47
    cases measured (0.924× on the other 29), and it has not yet been
    measured inside an interior-point method. METIS itself was not run
    again.
-4. `SupernodalLdl<f64, NaiveDense>` (no dependency) factorizes the ten
-   largest Netlib systems in 1.37× the time of `FaerLdl` (geometric
-   mean; worst 3.3×) on an Apple M2 with 0.6.0. The unreleased version
-   holds register tiles on packed panels in its `f64` kernels, with the
-   same bits as plain loops, and with the default feature `simd` runs
-   them on AVX2: on a Xeon E5-2699 v4 the ratio goes from 1.72× to 1.33×
-   (1.61× without `simd`), and its solves take 0.80× the time of 0.6.0
-   (0.69× `FaerLdl`'s solve); not yet measured on NEON
+4. `SupernodalLdl<f64, NaiveDense>` (no dependency) factorizes the twenty
+   KKT systems of the ten largest Netlib LPs in 1.23× the time of
+   `FaerLdl` on an Apple M2 Pro (NEON; 1.40× with 0.6.0) and in 1.33× on
+   a Xeon E5-2699 v4 with the default feature `simd` (AVX2; 1.61× without
+   it, 1.72× with 0.6.0), geometric means: 0.6.1 holds register tiles on
+   packed panels in its `f64` kernels, with the same bits as plain loops.
+   Its solves are now faster than `FaerLdl`'s on both machines (0.87× on
+   the M2, 0.69× on the Xeon with `simd`), but on the Xeon two small
+   systems solve slower than with 0.6.0 (fit2p and fit2d augmented, about
+   1.2× without `simd`; fit2d augmented about 1.1× with it): their
+   supernodes have few columns, and a criterion on the columns would
+   change the `DenseKernel` trait
    ([#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)).
-   With `FaerDense` the ratio is 1.00×.
+   With `FaerDense` the factorization ratio is 1.00×.
 5. `FaerLdl`'s count of bumped pivots is exact for the simplicial
    structure; for the supernodal one, negative-sign bumps are counted by
    value and may be overcounted (faer counts only the positive ones;
