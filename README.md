@@ -66,7 +66,13 @@ heading[1] = ColumnRef::Structural(Col(2));
 and `Colamd` (Davis, Gilbert, Larimore & Ng 2004) behind the `Ordering`
 trait, on a value-free `Pattern`; `Pattern::cholesky_nnz` counts the fill an
 ordering yields. Fill within 1.05× of SuiteSparse's on Netlib and
-Harwell–Boeing (331 comparisons, worst 1.029×).
+Harwell–Boeing (331 comparisons, worst 1.029×). Since the unreleased
+version, also our own `NestedDissection` (George 1973; multilevel vertex
+separators after Karypis & Kumar 1998, AMD on the small subgraphs, and a
+guard that keeps AMD on a subgraph where it fills less): opt-in, passed
+where `Amd` is. On pds-20's normal equations its `nnz(L)` is 0.594× our
+AMD's; over 40 KKT systems and 7 grids 0.877× (geometric mean, none
+above 1.0×), at 5–40× the ordering time of AMD.
 
 ```rust
 use xingo_sparse::{Amd, Natural, Ordering, OrderingTarget, Triplets};
@@ -158,14 +164,13 @@ In: CSC/CSR containers and a sparse work vector, generic in `T: Real`
 crate); the coordinate builder `Triplets` and `BlockPartition`; row/column
 scaling (geometric in powers of two, Curtis–Reid, ∞-norm); the dynamic LU
 with a reusable pivot sequence (`SymbolicLu`) for refactorizations of the
-same pattern; Forrest–Tomlin updates; AMD and COLAMD; the regularized,
+same pattern; Forrest–Tomlin updates; AMD, COLAMD and nested dissection; the regularized,
 refined KKT solver with the own supernodal LDLᵀ and the faer backend.
 
 Out, by decision: a complete dense library; sparse matrix products, QR,
 SVD, eigenvalues; iterative solvers and preconditioners beyond the
-refinement loop; complex scalars; METIS or any C binding (nested dissection
-was measured against METIS as an external tool and not adopted: our AMD's
-fill is 0.97× METIS's on average over 40 KKT systems); GPU.
+refinement loop; complex scalars; METIS or any C binding (the nested
+dissection is our own); GPU.
 Bartels–Golub updates are specified in the crate's contract and scheduled
 next.
 
@@ -217,12 +222,16 @@ ones that can be closed have an issue.
    largest known part of what is left is the bounds checks of their
    random accesses (about 11 % of the time when measured once, in an
    earlier version), which this crate keeps: it has no `unsafe`. Against METIS's nested
-   dissection (`ndmetis` 5.1.0, external tool) its fill is 0.97× on
-   average over 40 KKT systems (ten largest Netlib, five Kennington, five
-   MIPLIB 2017 root LPs, normal and augmented), from 0.43× to
-   1.63× (pds-20's normal equations); no nested dissection is planned
-   unless an interior-point method meets more cases like that one
-   ([#5](https://github.com/StrategicProjects/xingo-sparse/issues/5)).
+   dissection (`ndmetis` 5.1.0, run once as an external tool) its fill was
+   0.97× on average over 40 KKT systems, from 0.43× to 1.63× (pds-20's
+   normal equations), the ratios recorded in
+   [#5](https://github.com/StrategicProjects/xingo-sparse/issues/5). For
+   such systems the unreleased version adds our own `NestedDissection`
+   (0.594× our AMD's fill on pds-20's normal equations); it orders in
+   5–40× the CPU time of `Amd`, its defaults were chosen on 18 of the 47
+   cases measured (0.924× on the other 29), and it has not yet been
+   measured inside an interior-point method. METIS itself was not run
+   again.
 4. `SupernodalLdl<f64, NaiveDense>` (no dependency) factorizes the ten
    largest Netlib systems in 1.37× the time of `FaerLdl` (geometric
    mean; worst 3.3×): the dense kernels are plain blocked loops
@@ -298,8 +307,9 @@ solver, developed at [StrategicProjects](https://github.com/StrategicProjects).
 The algorithms are those of their authors, implemented here from the
 published papers: Suhl & Suhl (LU for simplex bases), Forrest & Tomlin
 (basis updates), Gilbert & Peierls and Hall & McKinnon (hypersparse solves),
-Amestoy, Davis & Duff (AMD), Davis, Gilbert, Larimore & Ng (COLAMD), Liu
-(elimination trees), Bunch & Kaufman and Duff & Reid (symmetric indefinite
+Amestoy, Davis & Duff (AMD), Davis, Gilbert, Larimore & Ng (COLAMD), George,
+Karypis & Kumar, Ashcraft & Liu, Fiduccia & Mattheyses and Hopcroft & Karp
+(nested dissection and its separators), Liu (elimination trees), Bunch & Kaufman and Duff & Reid (symmetric indefinite
 pivoting and delayed pivots; MA57), Altman & Gondzio and Arioli, Duff,
 Gratton & Pralet (regularization and refinement). [HiGHS](https://highs.dev),
 [SuiteSparse](https://github.com/DrTimothyAldenDavis/SuiteSparse) (AMD,

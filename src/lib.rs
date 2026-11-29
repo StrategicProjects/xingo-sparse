@@ -144,6 +144,9 @@
 //!   matrix; the regularized path untouched bit for bit. [`NaiveDense`]
 //!   with contiguous blocked loops (§5.16). Measured and not adopted:
 //!   nested dissection (our AMD's fill is 0.97× METIS's on average), a strided `DenseKernel`, `PANEL = 64`.
+//! * **ND5** (unreleased; issue #5) — [`NestedDissection`] (§5.18), the
+//!   nested dissection that L1.6b measured against METIS and left out,
+//!   now our own and opt-in: no default changes.
 //!
 //! ## Purpose (the first edition, unchanged)
 //! The revised simplex method (Chapter 6) works with the basis matrix `B`
@@ -192,7 +195,9 @@
 //! * §5.16 [`dense`] — [`DenseKernel`], [`NaiveDense`], `FaerDense`
 //!   (Algorithms P, B, T, G, S);
 //! * §5.17 [`supernodal`] — [`SupernodalLdl`], our own supernodal `LDLᵀ`
-//!   (Algorithms A, N, U, D, S).
+//!   (Algorithms A, N, U, D, S);
+//! * §5.18 [`nested`] — [`NestedDissection`], nested dissection with
+//!   multilevel vertex separators (Algorithms N, B, F, F′; issue #5).
 //!
 //! ## Notation
 //! `B ∈ R^{m×m}`; *rows* `i` and basis *positions* `k` both range over

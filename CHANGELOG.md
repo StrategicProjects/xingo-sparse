@@ -7,6 +7,26 @@ version may change the public API.
 
 ## [Unreleased]
 
+### Added
+
+* `NestedDissection` (module `nested`, Chapter 5.18; issue
+  [#5](https://github.com/StrategicProjects/xingo-sparse/issues/5)): a
+  nested-dissection ordering of our own behind the `Ordering` trait, off
+  unless a caller passes it where it passes `Amd`. Multilevel vertex
+  separators (heavy-edge matching sorted by degree, greedy growing, FM, a
+  vertex cover of the cut refined on every level, three coarsening
+  targets per dissection), AMD on the small subgraphs, and a guard that
+  keeps the AMD of a dissected subgraph when that fills less. Deterministic,
+  no `unsafe`; every threshold is a public field (`#[non_exhaustive]`;
+  create it with `NestedDissection::new()` or `Default`).
+* Fill (`nnz(L)`) against our `Amd`: 0.594× on pds-20's normal equations
+  (symbolic flops 0.313×); 0.877× over 40 KKT systems (ten largest Netlib,
+  five Kennington, five MIPLIB 2017 root LPs, augmented and normal) and 7
+  2D/3D grids, geometric mean, none above 1.0×; 0.924× on the 29 cases not
+  used to choose the defaults. Ordering time 5–40× `Amd`'s (CPU, measured
+  on a loaded machine). The existing orderings are unchanged, bit for bit
+  (1 120 permutations of 112 LPs compared).
+
 ### Performance
 
 * `Amd` on a structurally symmetric pattern (the `L₀ + L₀ᵀ` that
