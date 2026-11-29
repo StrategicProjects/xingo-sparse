@@ -244,7 +244,8 @@ ones that can be closed have an issue.
    holds register tiles on packed panels in its `f64` kernels, with the
    same bits as plain loops, and with the default feature `simd` runs
    them on AVX2: on a Xeon E5-2699 v4 the ratio goes from 1.72× to 1.33×
-   (1.61× without `simd`); not yet measured on NEON
+   (1.61× without `simd`), and its solves take 0.80× the time of 0.6.0
+   (0.69× `FaerLdl`'s solve); not yet measured on NEON
    ([#3](https://github.com/StrategicProjects/xingo-sparse/issues/3)).
    With `FaerDense` the ratio is 1.00×.
 5. `FaerLdl`'s count of bumped pivots is exact for the simplicial

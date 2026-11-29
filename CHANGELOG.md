@@ -50,6 +50,20 @@ version may change the public API.
   NaiveDense>` goes from 1.72× to 1.33× the time of `FaerLdl` on that
   machine. Calls of fewer than 4 096 multiply-subtract pairs keep the
   loops of 0.6.0.
+* The solves of `SupernodalLdl<f64, NaiveDense>` take the kernel path
+  (step S0′ of Chapter 5.17) for supernodes of at least 24 rows:
+  `NaiveDense` now overrides `solve_unit_lower` and `solve_unit_lower_t`
+  for `f64` with Algorithms V′ and W′ (Chapter 5.16.1: four columns at a
+  time, the quad of the solution loaded once for the four, AVX2 with
+  `simd`), and its `solve_min_rows` is 24 for `f64` (still `usize::MAX`
+  for every other scalar type). Same bits as 0.6.0: the solutions and the
+  factors of the twenty systems below hash the same. One solve (forward
+  and backward) of the twenty KKT systems of the ten largest Netlib LPs
+  takes 0.80× the time of 0.6.0 with `simd` (geometric mean; 0.49–1.13)
+  and 0.86× without it (0.53–1.20), 0.69× the time of `FaerLdl`'s solve
+  (Xeon E5-2699 v4, shared server, 5 interleaved rounds). The threshold
+  is a cost switch, chosen on a per-block probe and a sweep of the whole
+  solve (flat from 1 to 128 rows).
 
 * `Amd` on a structurally symmetric pattern (the `L₀ + L₀ᵀ` that
   `SupernodalLdl` and `FaerLdl` hand it) copies the off-diagonal entries
