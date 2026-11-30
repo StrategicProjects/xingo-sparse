@@ -1065,8 +1065,26 @@ proptest! {
                 .filter(|&r| le(0.5 * amax, alpha[r].abs(), 0.0))
                 .collect();
             let r = ok[rng.below(ok.len())];
-            prop_assert_eq!(f.update(r, alpha[r]).unwrap(), UpdateOutcome::Updated);
-            basis[r] = cand;
+            // Step U4/U4′ may refuse the exchange on an updated factor with
+            // growth (seed 3591491891958106088: `m = 86`, 70%-dense basis,
+            // 21 exchanges). The refusal is transactional: the factor still
+            // solves bit for bit as before, and the caller refactorizes the
+            // new basis, as the simplex does.
+            let probe = sparse_rhs(&mut rng, m, 1 + m / 4);
+            let before = solve_in(&mut f.clone(), &probe, false, false);
+            match f.update(r, alpha[r]).unwrap() {
+                UpdateOutcome::Updated => basis[r] = cand,
+                UpdateOutcome::RefactorNeeded(RefactorReason::Unstable) => {
+                    let after = solve_in(&mut f.clone(), &probe, false, false);
+                    prop_assert!(
+                        before.iter().zip(&after).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "a refused update changed the factor"
+                    );
+                    basis[r] = cand;
+                    prop_assert!(fz(&mut f, &basis, &a).is_ok());
+                }
+                out @ UpdateOutcome::RefactorNeeded(_) => prop_assert!(false, "unexpected outcome {out:?}"),
+            }
             prop_assert!(f.check_invariants().is_ok(), "{:?}", f.check_invariants());
         }
         // The updated factor against a fresh one and the oracle, both modes.
