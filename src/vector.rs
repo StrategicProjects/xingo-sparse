@@ -46,6 +46,16 @@
 //! at a tiny sentinel value; the explicit mark costs one byte per position
 //! and keeps exact zeros exact.
 //!
+//! *Rebuilding the pattern* (`rebuild_pattern`, after a dense solve or a
+//! dense sweep) scans `0..size` once and keeps the positions with
+//! `val[i] ≠ 0`, in increasing order. The scan is written without a
+//! data-dependent branch: each position is stored at the next free slot of
+//! the pattern, whose length grows by one only if the value is nonzero, and
+//! the mark is set to that test. On vectors of mixed density (a third to
+//! two thirds nonzero, the dense results of the simplex method) the branch
+//! of a plain scan is mispredicted about half of the time; the result is the
+//! same pattern in the same order (task SX7).
+//!
 //! ## Invariants
 //! (V1) `val.len() = mark.len() = size`.
 //! (V2) Sparse mode: the entries of `P` are distinct and `< size`;
@@ -333,12 +343,17 @@ impl<T: Real> SparseVec<T> {
     /// `y`, in increasing order (`O(size)`).
     pub fn rebuild_pattern(&mut self) {
         self.unmark_pattern();
-        for (i, &v) in (0..self.size).zip(&self.val) {
-            if !is_exact_zero(v) {
-                self.mark[i as usize] = true;
-                self.idx.push(i);
-            }
+        // Branch-free scan (see the module documentation): every position
+        // is written at slot `count`, which advances only past a nonzero.
+        self.idx.resize(self.size as usize, 0);
+        let mut count = 0_usize;
+        for ((i, &v), m) in (0..self.size).zip(&self.val).zip(&mut self.mark) {
+            let nz = !is_exact_zero(v);
+            self.idx[count] = i;
+            *m = nz;
+            count += usize::from(nz);
         }
+        self.idx.truncate(count);
         self.sparse = true;
     }
 
