@@ -5,6 +5,37 @@ All notable changes to `xingo-sparse` are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/); before 1.0, a minor
 version may change the public API.
 
+## [0.6.2] — 2026-12-01
+
+A faster `SparseVec::rebuild_pattern`. Every result of 0.6.1 is unchanged
+bit for bit; no public item is added, removed or changed, so this is a
+patch release: code that builds with 0.6.1 builds with 0.6.2.
+
+### Performance
+
+* `SparseVec::rebuild_pattern` (the `O(size)` scan that rebuilds the
+  pattern of a vector after a dense solve or a dense sweep; Chapter 5.8.3)
+  no longer has a data-dependent branch: each position is written at the
+  next free slot of the pattern, whose length grows only past a nonzero,
+  and the mark receives that same test. The pattern is the same, in the
+  same increasing order, and so are the marks; no `unsafe`. On vectors of
+  mixed density (a third to two thirds nonzero, the usual dense results
+  of the simplex method) the branch of the plain scan was mispredicted
+  about half of the time. Measured through the Xingó dual simplex, which
+  calls it after every dense FTRAN, BTRAN and pivot row (Apple M2 Pro,
+  one run at a time, same iterations and same bits): total time of the 93
+  Netlib LPs 21.25 s → 19.34 s (0.911×); dfl001 9.07 s → 7.50 s (0.83×);
+  d2q06c 0.800 s → 0.735 s; pilot87 6.36 s → 6.24 s. Not measured on
+  x86_64.
+
+### Tests
+
+* The property test `hypersparse_solves_match_dense` now accepts an
+  update refused as `RefactorNeeded(Unstable)` (it checks that the factor
+  still solves bit for bit as before the refusal, refactorizes and goes
+  on) instead of assuming that every random exchange is stable. The
+  library is unchanged by this.
+
 ## [0.6.1] — 2026-11-29
 
 An own nested-dissection ordering, register-tiled `f64` kernels for
@@ -571,6 +602,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.6.2]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.2
 [0.6.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.1
 [0.6.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.0
 [0.5.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.5.0
