@@ -2600,6 +2600,66 @@ proptest! {
             prop_assert_eq!(outcome(&fresh, r_fresh), outcome(&reused, r_reused));
         }
     }
+
+    /// SX13: the triangular phase on the windows leaves the elimination in
+    /// the state the file-based phase of before left it — the same files,
+    /// line by line in the same order, the same count lists bucket by
+    /// bucket in the same order, the same steps, `L` and `U` rows — and the
+    /// whole factorization gives the same factors and the same errors, bit
+    /// for bit, with either pre-order of the bump and either scale of the
+    /// tolerances.
+    #[test]
+    fn window_triangular_phase_matches_the_files(
+        m in 1_usize..60,
+        kind in 0_usize..5,
+        twist in 0_usize..5,
+        seed in any::<u64>(),
+        colamd in any::<bool>(),
+        column in any::<bool>(),
+    ) {
+        let mut rng = Rng::new(seed);
+        let a = sx13_matrix(&mut rng, m, kind, twist);
+        let opts = if column { column_scaled(LuOptions::default()) } else { LuOptions::default() };
+        let (new, old) = crate::factor::triangular_snapshots::<f64, _>(&a, opts);
+        prop_assert_eq!(new, old);
+        let pre = colamd.then_some(PreOrder::Colamd);
+        let mut f_new = LuF64::new(opts);
+        f_new.set_pre_order(pre);
+        let mut f_old = LuF64::new(opts);
+        f_old.set_pre_order(pre);
+        let r_new = f_new.factorize(&a);
+        let r_old = f_old.factorize_reference(&a);
+        prop_assert_eq!(outcome(&f_new, r_new), outcome(&f_old, r_old));
+    }
+}
+
+/// SX13 on simplex-like bases with logicals and extra columns (the
+/// `(heading, A)` source of the simplex method), including bases with a
+/// repeated column: the new triangular phase against the old one.
+#[test]
+fn window_triangular_phase_matches_the_files_on_headings() {
+    for seed in 1..200_u64 {
+        let mut rng = Rng::new(seed);
+        let m = 1 + rng.below(80);
+        let shape = shape_of(rng.below(4));
+        let (a, mut basis) = gen_basis(&mut rng, m, shape, 4);
+        if seed % 3 == 0 && m > 1 {
+            let (p, q) = (rng.below(m), rng.below(m));
+            basis[p] = basis[q];
+        }
+        let (new, old) =
+            crate::factor::triangular_snapshots::<f64, _>(&(&basis[..], &a), LuOptions::default());
+        assert_eq!(new, old, "seed {seed}");
+        let mut f_new = LuF64::default();
+        let mut f_old = LuF64::default();
+        let r_new = f_new.factorize(&(&basis[..], &a));
+        let r_old = f_old.factorize_reference(&(&basis[..], &a));
+        assert_eq!(
+            outcome(&f_new, r_new),
+            outcome(&f_old, r_old),
+            "seed {seed}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -54,10 +54,12 @@
 //! Given the columns of `B` through a [`crate::ColumnSource`] (in the
 //! simplex method: the basis heading and `A`).
 //!
-//! L1. [Load.] Validate the source (Chapter 5.1, B1). Build `S = B` in
-//!     a column file with values and a row file with the pattern only;
-//!     record `nnz(B)` and `max |b_ij|`; with `TolScale::Column`, record
-//!     `τ_j` and `ε_j` from `β_j`. Bucket columns and rows by count.
+//! L1. [Load.] Validate the source (Chapter 5.1, B1). Copy `B` once into
+//!     a static column-major array with values and its row-major pattern,
+//!     and make `S = B` a set of *windows* on them (section "The
+//!     triangular phase on the static matrix" below); record `nnz(B)` and
+//!     `max |b_ij|`; with `TolScale::Column`, record `τ_j` and `ε_j` from
+//!     `β_j`. Bucket columns and rows by count.
 //! L2. [Empty columns.] Every active column with `c_j = 0` is *dead*: it
 //!     can never be pivoted. Remove it (its position joins the deficiency
 //!     list).
@@ -72,7 +74,14 @@
 //!     *triangular phase*: no arithmetic beyond one division per `L` entry.
 //!     Singleton pivots are forced (the only entry of their row or column in
 //!     any completion of the elimination), so no threshold is applied to
-//!     them; they cannot create growth in `U`.
+//!     them; they cannot create growth in `U`. Steps L2–L4 run on the
+//!     windows of step L1: a singleton pivot is step L6 without the update
+//!     of `S` (its `L` column or its `U` row is empty).
+//! L4′. [Files.] When neither L3 nor L4 applies, copy what is left of `S`
+//!     — the bump — into a column file with values and a row file with the
+//!     pattern only, cross-linked (Chapter 5.2, Algorithm T), every line in
+//!     the order of its window and every hint exact. Steps L5 and L5′ work
+//!     on these files.
 //! L5. [Markowitz.] Otherwise (the *bump*), remove the empty columns as in
 //!     L2; if no active column remains, go to L7. Run Algorithm M to obtain
 //!     a pivot and a list of dead columns; remove the dead columns, pivot
@@ -162,8 +171,79 @@
 //! hints exact). The deletions keep the lines in the same
 //! order as the searches did, so the elimination — pivots, fill, the order
 //! of `L` and `U` — is the same, bit for bit. Invariant (S3) of Chapter 5.2
-//! is checked after the load and after the triangular phase in debug
-//! builds.
+//! is checked, with exact hints, when the files are built (step L4′) in
+//! debug builds; the windows of the triangular phase are checked by
+//! `Windows::check` after step L1 and before step L4′.
+//!
+//! ### The triangular phase on the static matrix (task SX13)
+//! A simplex basis is mostly triangular: on triptim1 and fit2p all but a
+//! few dozen of the `m` pivots are singletons, and before task SX13 each of
+//! them went through the dynamic files — a removal through the twin links
+//! (Algorithm T) for every entry of its row and column, with a search of
+//! every short line and a relinking of every long one. Nothing of that is
+//! needed until the bump: the singleton steps only *remove* entries, never
+//! add one, so `S` stays a subset of `B` and can be kept as *windows* on a
+//! static copy of `B`.
+//!
+//! *Notation.* `B` is stored once, column-major: entry `e` (its number in
+//! that array) is `(row(e), col(e), b_e)`, and row `i` lists its entries
+//! in column order. Line `ℓ` of `S` (a column or a row) is the window
+//! `ord_ℓ[0 .. len_ℓ)` of an array of entry numbers over the segment of
+//! `ℓ`, and every entry knows its position in the window of its column,
+//! `cpos(e)`, and of its row, `rpos(e)`. Initially the column windows hold
+//! the entries in the order of the source and the row windows in the
+//! order of the columns — the order in which step L1 used to append them
+//! to the two files.
+//!
+//! Algorithm W (removal of `e` from the window of its line `ℓ`).
+//! W1. Let `q` be the position of `e` and `f = ord_ℓ[len_ℓ − 1]`.
+//! W2. Set `ord_ℓ[q] ← f`, `pos(f) ← q`, `len_ℓ ← len_ℓ − 1`.
+//!
+//! That is exactly the move of [`LineStore`]'s removal (the last entry of
+//! the line takes the place of the removed one), without its search: the
+//! position is read from `cpos`/`rpos`, which W2 keeps exact. The steps of
+//! the triangular phase are then:
+//!
+//! * a pivot on `(p, c)` (step L6 with an empty `U` row or `L` column):
+//!   column `c` is closed (`len_c ← 0`); its other entries leave their rows
+//!   by W, in the order of the window of `c`, giving the `L` column in that
+//!   order; then `(p, c)` leaves row `p` by W; the remaining entries of
+//!   row `p` leave their columns by W, in the order of the window of `p`,
+//!   giving the `U` row in that order; row `p` is closed;
+//! * a dead column `j` (steps L2, L3): its entries leave their rows by W,
+//!   in the order of its window; column `j` is closed.
+//!
+//! The count lists receive the same calls as before, in the same order,
+//! with the counts `len_ℓ`.
+//!
+//! *Why the same factors, bit for bit.* Before task SX13 the same steps ran
+//! on the files: a pivot cleared column `c` and removed its entries from
+//! the rows `i` of the `L` column (in the order of column `c`), then from
+//! row `p`, then the entries of row `p` from their columns (in the order of
+//! row `p`), and cleared row `p`; a dead column removed its entries from
+//! their rows in its order. Every removal was a swap with the last entry
+//! of the line ([`LineStore`], Algorithm T, step T1; the hints decide only
+//! *how* the position is found, never which one it is). So, by induction
+//! over the steps: the windows hold the same entries as the lines of the
+//! files, *in the same order*; the counts are the same; the count lists
+//! get the same calls and so hold their elements in the same order; hence
+//! L3 and L4 pick the same `(p, c)`, the `L` column and the `U` row come
+//! in the same order, and their values are the same quotients `b_ic /
+//! b_pc` and copies `b_pj`. At step L4′ the files built from the windows
+//! hold every line of the bump in the order the old files had, with the
+//! same count lists and `tiny` flags (nothing of the triangular phase
+//! touches them), so steps L5–L7 run the same operations. The only
+//! difference is in the hints of the files — exact after L4′, where the
+//! old files had searched the short lines — and the hints never change a
+//! result (Chapter 5.2, path identity). Checked: the files and count lists
+//! after the triangular phase, and the factors, against the old
+//! file-based phase (kept for the tests), on random bases of every shape
+//! with singular, dead and negligible columns, and on every basis of the
+//! Netlib and MIPLIB runs of task SX13.
+//!
+//! Cost: a singleton pivot costs `O(1)` per entry of its row and column —
+//! no search, no relinking, no growth of a file — and building the files
+//! costs `O(nnz)` of the bump only.
 //!
 //! ### Work arrays kept between factorizations (task SX13)
 //! A simplex method factorizes its basis every hundred iterations or so,
@@ -369,7 +449,8 @@
 //! bytes per entry in `f64`).
 //!
 //! ## Complexity
-//! The triangular phase costs `O(nnz(B))` plus one division per `L` entry.
+//! The triangular phase costs `O(nnz(B))` plus one division per `L` entry,
+//! with `O(1)` per removal (Algorithm W).
 //! A Markowitz pivot costs `O(Σ_j c_j)` over the columns of its `U` row,
 //! plus the bounded search. (Before task P3.37 every deletion also searched
 //! its line, `O(Σ_i r_i²)` per factorization: on `hypothyroid-k1` half the
@@ -1441,13 +1522,94 @@ impl<T: Real> Factors<T> {
     }
 }
 
+/// Tests of task SX13: the triangular phase on the windows against the
+/// file-based phase of before.
+#[cfg(test)]
+impl<T: Real, U: BasisUpdate<T>> Lu<T, U> {
+    /// [`LuFactor::factorize`] with the triangular phase of before task
+    /// SX13: step L4′ on the whole of `B`, then steps L2–L4 on the files.
+    pub(crate) fn factorize_reference<C: ColumnSource<T>>(
+        &mut self,
+        cols: &C,
+    ) -> Result<(), LuError> {
+        self.factors.valid = false;
+        self.factors.spike_valid = false;
+        cols.validate()?;
+        self.factors.m = cols.m();
+        let mut k = Kernel::load(cols, self.opts, LuWork::default());
+        k.load_files();
+        k.triangular_phase_files();
+        match self.pre_order {
+            None => k.markowitz_phase(),
+            Some(PreOrder::Colamd) => k.preordered_phase(),
+        }
+        let (elim, _) = k.into_parts();
+        self.finish(elim)
+    }
+}
+
+/// The state of the elimination right after the triangular phase — the
+/// files (every line in order, values as bits), the count lists (every
+/// bucket in order), the `tiny` flags, the dead columns and the steps —
+/// with the new phase (`.0`) and with the phase of before (`.1`).
+#[cfg(test)]
+pub(crate) fn triangular_snapshots<T: Real, C: ColumnSource<T>>(
+    basis: &C,
+    opts: LuOptions,
+) -> (Vec<u64>, Vec<u64>) {
+    let snap = |k: &Kernel<T>| {
+        let mut out: Vec<u64> = Vec::new();
+        for j in 0..k.m {
+            let (idx, val) = k.cols.line(j);
+            out.push(idx.len() as u64);
+            out.extend(idx.iter().map(|&i| u64::from(i)));
+            out.extend(val.iter().map(|v| v.to_f64().to_bits()));
+        }
+        for i in 0..k.m {
+            let idx = k.rows.indices(i);
+            out.push(idx.len() as u64);
+            out.extend(idx.iter().map(|&j| u64::from(j)));
+        }
+        for lists in [&k.col_lists, &k.row_lists] {
+            for c in 0..=k.m {
+                out.push(u64::MAX);
+                let mut e = lists.first(c);
+                while let Some(x) = e {
+                    out.push(x as u64);
+                    e = lists.next(x);
+                }
+            }
+        }
+        out.extend(k.tiny.iter().map(|&t| u64::from(t)));
+        out.extend(k.dead.iter().map(|&j| j as u64));
+        out.extend(k.step_row.iter().map(|&p| u64::from(p)));
+        out.extend(k.step_col.iter().map(|&q| u64::from(q)));
+        out.extend(k.l_index.iter().map(|&i| u64::from(i)));
+        out.extend(k.l_value.iter().map(|v| v.to_f64().to_bits()));
+        out.extend(
+            k.u_trip
+                .iter()
+                .map(|&(i, j, _)| (u64::from(i) << 32) | u64::from(j)),
+        );
+        out.extend(k.u_trip.iter().map(|&(_, _, v)| v.to_f64().to_bits()));
+        out.extend([k.col_singletons, k.row_singletons].map(|n| n as u64));
+        out
+    };
+    let mut new = Kernel::load(basis, opts, LuWork::default());
+    new.triangular_phase();
+    let mut old = Kernel::load(basis, opts, LuWork::default());
+    old.load_files();
+    old.triangular_phase_files();
+    (snap(&new), snap(&old))
+}
+
 /// The work arrays of Algorithm L that outlive a factorization (section
 /// "Work arrays kept between factorizations"): every one is reset by
 /// [`Kernel::load`] to the state of a fresh allocation.
 struct LuWork<T: Real> {
-    /// Line counts and capacities of step L1.
-    col_len: Vec<usize>,
-    row_len: Vec<usize>,
+    /// `B` and the windows of `S` (steps L1–L4).
+    win: Windows<T>,
+    /// Capacities of the lines of the files (step L4′).
     caps: Vec<usize>,
     col_tau: Vec<T>,
     col_eps: Vec<T>,
@@ -1467,8 +1629,7 @@ struct LuWork<T: Real> {
 impl<T: Real> Default for LuWork<T> {
     fn default() -> Self {
         Self {
-            col_len: Vec::new(),
-            row_len: Vec::new(),
+            win: Windows::default(),
             caps: Vec::new(),
             col_tau: Vec::new(),
             col_eps: Vec::new(),
@@ -1498,6 +1659,175 @@ impl<T: Real> Clone for LuWork<T> {
 impl<T: Real> core::fmt::Debug for LuWork<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LuWork").finish_non_exhaustive()
+    }
+}
+
+/// `B` as a static column-major matrix and the active submatrix `S` of
+/// the triangular phase as windows on it (section "The triangular phase on
+/// the static matrix").
+struct Windows<T: Real> {
+    /// Entry `e` of `B` is `(a_row[e], a_col[e], a_val[e])`; column `k`
+    /// holds the entries `a_ptr[k] .. a_ptr[k + 1]`, in the order of the
+    /// source.
+    a_ptr: Vec<usize>,
+    a_row: Vec<u32>,
+    a_col: Vec<u32>,
+    a_val: Vec<T>,
+    /// Row `i` owns the segment `r_ptr[i] .. r_ptr[i + 1]` of `r_ord`.
+    r_ptr: Vec<usize>,
+    /// The window of column `k`: `c_ord[a_ptr[k] .. a_ptr[k] + c_len[k]]`
+    /// (entry numbers); `c_pos[e]` is the position of `e` in it.
+    c_ord: Vec<usize>,
+    c_len: Vec<usize>,
+    c_pos: Vec<usize>,
+    /// The window of row `i`: `r_ord[r_ptr[i] .. r_ptr[i] + r_len[i]]`;
+    /// `r_pos[e]` is the position of `e` in it.
+    r_ord: Vec<usize>,
+    r_len: Vec<usize>,
+    r_pos: Vec<usize>,
+}
+
+impl<T: Real> Default for Windows<T> {
+    fn default() -> Self {
+        Self {
+            a_ptr: Vec::new(),
+            a_row: Vec::new(),
+            a_col: Vec::new(),
+            a_val: Vec::new(),
+            r_ptr: Vec::new(),
+            c_ord: Vec::new(),
+            c_len: Vec::new(),
+            c_pos: Vec::new(),
+            r_ord: Vec::new(),
+            r_len: Vec::new(),
+            r_pos: Vec::new(),
+        }
+    }
+}
+
+impl<T: Real> Windows<T> {
+    /// Step L1: copies `B` and opens every window on its whole line — the
+    /// columns in the order of the source, the rows in the order of the
+    /// columns — reusing the arrays.
+    fn load<C: ColumnSource<T>>(&mut self, basis: &C) {
+        let m = basis.m();
+        self.a_ptr.clear();
+        self.a_row.clear();
+        self.a_col.clear();
+        self.a_val.clear();
+        self.r_len.clear();
+        self.r_len.resize(m, 0);
+        self.a_ptr.push(0);
+        for k in 0..m {
+            let k32 = idx32(k);
+            basis.for_each_entry(k, |i, v| {
+                self.a_row.push(i);
+                self.a_col.push(k32);
+                self.a_val.push(v);
+                self.r_len[i as usize] += 1;
+            });
+            self.a_ptr.push(self.a_row.len());
+        }
+        let nnz = self.a_row.len();
+        self.c_len.clear();
+        self.c_len
+            .extend(self.a_ptr.windows(2).map(|w| w[1] - w[0]));
+        self.c_ord.clear();
+        self.c_ord.extend(0..nnz);
+        self.c_pos.clear();
+        self.c_pos.extend(
+            self.a_col
+                .iter()
+                .enumerate()
+                .map(|(e, &k)| e - self.a_ptr[k as usize]),
+        );
+        // Rows: counting sort of the entries, in the order of the columns.
+        self.r_ptr.clear();
+        self.r_ptr.push(0);
+        let mut s = 0;
+        for n in &mut self.r_len {
+            s += *n;
+            self.r_ptr.push(s);
+            *n = 0;
+        }
+        self.r_ord.clear();
+        self.r_ord.resize(nnz, NIL);
+        self.r_pos.clear();
+        self.r_pos.resize(nnz, NIL);
+        for (e, &i) in self.a_row.iter().enumerate() {
+            let i = i as usize;
+            let r = self.r_len[i];
+            self.r_ord[self.r_ptr[i] + r] = e;
+            self.r_pos[e] = r;
+            self.r_len[i] = r + 1;
+        }
+        debug_assert!(self.check(), "windows of B");
+    }
+
+    /// The entry at position `q` of the window of column `j`.
+    #[inline]
+    fn col_entry(&self, j: usize, q: usize) -> usize {
+        debug_assert!(q < self.c_len[j]);
+        self.c_ord[self.a_ptr[j] + q]
+    }
+
+    /// The entry at position `r` of the window of row `i`.
+    #[inline]
+    fn row_entry(&self, i: usize, r: usize) -> usize {
+        debug_assert!(r < self.r_len[i]);
+        self.r_ord[self.r_ptr[i] + r]
+    }
+
+    /// Algorithm W on the window of the column of `e`.
+    #[inline]
+    fn remove_from_col(&mut self, e: usize) {
+        let j = self.a_col[e] as usize;
+        let (base, q) = (self.a_ptr[j], self.c_pos[e]);
+        debug_assert_eq!(self.c_ord[base + q], e, "c_pos is exact");
+        let last = self.c_len[j] - 1;
+        let f = self.c_ord[base + last];
+        self.c_ord[base + q] = f;
+        self.c_pos[f] = q;
+        self.c_len[j] = last;
+    }
+
+    /// Algorithm W on the window of the row of `e`.
+    #[inline]
+    fn remove_from_row(&mut self, e: usize) {
+        let i = self.a_row[e] as usize;
+        let (base, r) = (self.r_ptr[i], self.r_pos[e]);
+        debug_assert_eq!(self.r_ord[base + r], e, "r_pos is exact");
+        let last = self.r_len[i] - 1;
+        let f = self.r_ord[base + last];
+        self.r_ord[base + r] = f;
+        self.r_pos[f] = r;
+        self.r_len[i] = last;
+    }
+
+    /// The windows are inside their segments, the positions exact, and a
+    /// column and a row window hold the same entries.
+    fn check(&self) -> bool {
+        let m = self.c_len.len();
+        let cols_ok = (0..m).all(|j| {
+            self.a_ptr[j] + self.c_len[j] <= self.a_ptr[j + 1]
+                && (0..self.c_len[j]).all(|q| {
+                    let e = self.col_entry(j, q);
+                    self.a_col[e] as usize == j
+                        && self.c_pos[e] == q
+                        && self.r_pos[e] < self.r_len[self.a_row[e] as usize]
+                        && self.row_entry(self.a_row[e] as usize, self.r_pos[e]) == e
+                })
+        });
+        let rows_ok = (0..m).all(|i| {
+            self.r_ptr[i] + self.r_len[i] <= self.r_ptr[i + 1]
+                && (0..self.r_len[i]).all(|r| {
+                    let e = self.row_entry(i, r);
+                    self.a_row[e] as usize == i && self.r_pos[e] == r
+                })
+        });
+        let n_c: usize = self.c_len.iter().sum();
+        let n_r: usize = self.r_len.iter().sum();
+        cols_ok && rows_ok && n_c == n_r
     }
 }
 
@@ -1535,9 +1865,9 @@ struct Kernel<T: Real> {
     cancelled: Vec<(usize, u32)>,
     lcol: Vec<(u32, T)>,
     urow: Vec<(u32, T)>,
-    /// Arrays of step L1 kept only for their room.
-    col_len: Vec<usize>,
-    row_len: Vec<usize>,
+    /// `B` and the windows of `S` in the triangular phase (steps L1–L4).
+    win: Windows<T>,
+    /// Capacities of the lines of the files (step L4′).
     caps: Vec<usize>,
     nnz_basis: usize,
     max_basis: T,
@@ -1595,20 +1925,19 @@ impl<T: Real> Candidate<T> {
 }
 
 impl<T: Real> Kernel<T> {
-    /// Step L1.
-    #[allow(clippy::too_many_lines)] // step L1 and the reset of the work arrays
+    /// Step L1. The files of `S` stay empty until step L4′
+    /// ([`Kernel::load_files`]).
     fn load<C: ColumnSource<T>>(basis: &C, opts: LuOptions, work: LuWork<T>) -> Self {
         let m = basis.m();
         let abs_tol = T::from_f64(opts.abs_pivot_tol);
         let drop_tol = T::from_f64(opts.drop_tol);
         let LuWork {
-            mut col_len,
-            mut row_len,
-            mut caps,
+            mut win,
+            caps,
             mut col_tau,
             mut col_eps,
-            mut cols,
-            mut rows,
+            cols,
+            rows,
             mut col_lists,
             mut row_lists,
             mut wmap,
@@ -1619,49 +1948,37 @@ impl<T: Real> Kernel<T> {
             mut lcol,
             mut urow,
         } = work;
-        for v in [&mut col_len, &mut row_len] {
-            v.clear();
-            v.resize(m, 0);
-        }
-        for (k, len) in col_len.iter_mut().enumerate() {
-            basis.for_each_entry(k, |i, _| {
-                *len += 1;
-                row_len[i as usize] += 1;
-            });
-        }
+        win.load(basis);
         // τ_j and ε_j from β_j (TolScale::Column only).
         col_tau.clear();
         col_eps.clear();
         if opts.tol_scale == TolScale::Column {
-            for k in 0..m {
-                let mut beta = T::ZERO;
-                basis.for_each_entry(k, |_, v| beta = beta.max(v.abs()));
+            for w in win.a_ptr.windows(2) {
+                let beta = win.a_val[w[0]..w[1]]
+                    .iter()
+                    .fold(T::ZERO, |g, &v| g.max(v.abs()));
                 col_tau.push(abs_tol * beta);
                 col_eps.push(drop_tol * beta);
             }
         }
-        caps.clear();
-        caps.extend(col_len.iter().map(|&n| n + 4));
-        cols.reset_linked(&caps, true);
-        caps.clear();
-        caps.extend(row_len.iter().map(|&n| n + 4));
-        rows.reset_linked(&caps, false);
         let mut max_basis = T::ZERO;
         tiny.clear();
         tiny.resize(m, false);
         for (k, tiny_k) in tiny.iter_mut().enumerate() {
             let eps_k = col_eps.get(k).copied().unwrap_or(drop_tol);
-            basis.for_each_entry(k, |i, v| {
+            for &v in &win.a_val[win.a_ptr[k]..win.a_ptr[k + 1]] {
                 *tiny_k |= is_zero(v, eps_k);
-                let (q, r) = (cols.len(k), rows.len(i as usize));
-                cols.push_linked(k, i, v, r);
-                rows.push_linked(i as usize, idx32(k), T::ZERO, q);
                 max_basis = max_basis.max(v.abs());
-            });
+            }
         }
-        debug_assert_eq!(check_links(&cols, &rows, true), Ok(()));
         col_lists.reset(m, m);
         row_lists.reset(m, m);
+        for (j, &n) in win.c_len.iter().enumerate() {
+            col_lists.insert(j, n);
+        }
+        for (i, &n) in win.r_len.iter().enumerate() {
+            row_lists.insert(i, n);
+        }
         for v in [&mut wmap, &mut lmap] {
             v.clear();
             v.resize(m, NIL);
@@ -1670,12 +1987,6 @@ impl<T: Real> Kernel<T> {
         cancelled.clear();
         lcol.clear();
         urow.clear();
-        for j in 0..m {
-            col_lists.insert(j, cols.len(j));
-        }
-        for i in 0..m {
-            row_lists.insert(i, rows.len(i));
-        }
         Self {
             m,
             abs_tol,
@@ -1684,7 +1995,7 @@ impl<T: Real> Kernel<T> {
             search_limit: opts.search_limit,
             col_tau,
             col_eps,
-            nnz_basis: cols.live(),
+            nnz_basis: win.a_row.len(),
             cols,
             rows,
             col_lists,
@@ -1696,8 +2007,7 @@ impl<T: Real> Kernel<T> {
             cancelled,
             lcol,
             urow,
-            col_len,
-            row_len,
+            win,
             caps,
             max_basis,
             step_row: Vec::with_capacity(m),
@@ -1715,12 +2025,37 @@ impl<T: Real> Kernel<T> {
         }
     }
 
+    /// Step L4′: the files of `S` from the windows, every line in the
+    /// order of its window and every hint exact (Algorithm T), into the
+    /// arrays of the previous factorization.
+    fn load_files(&mut self) {
+        let w = &self.win;
+        self.caps.clear();
+        self.caps.extend(w.c_len.iter().map(|&n| n + 4));
+        self.cols.reset_linked(&self.caps, true);
+        self.caps.clear();
+        self.caps.extend(w.r_len.iter().map(|&n| n + 4));
+        self.rows.reset_linked(&self.caps, false);
+        for j in 0..self.m {
+            for q in 0..w.c_len[j] {
+                let e = w.col_entry(j, q);
+                self.cols.push_linked(j, w.a_row[e], w.a_val[e], w.r_pos[e]);
+            }
+        }
+        for i in 0..self.m {
+            for r in 0..w.r_len[i] {
+                let e = w.row_entry(i, r);
+                self.rows.push_linked(i, w.a_col[e], T::ZERO, w.c_pos[e]);
+            }
+        }
+        debug_assert_eq!(check_links(&self.cols, &self.rows, true), Ok(()));
+    }
+
     /// The output fields, moved (step L7 reads nothing else), and the
     /// work arrays, for the next factorization.
     fn into_parts(self) -> (Elim<T>, LuWork<T>) {
         let work = LuWork {
-            col_len: self.col_len,
-            row_len: self.row_len,
+            win: self.win,
             caps: self.caps,
             col_tau: self.col_tau,
             col_eps: self.col_eps,
@@ -1906,8 +2241,116 @@ impl<T: Real> Kernel<T> {
         }
     }
 
-    /// Steps L2–L4.
+    /// Steps L2–L4 on the windows (Algorithm W), then step L4′.
     fn triangular_phase(&mut self) {
+        loop {
+            // L2. Empty columns.
+            while let Some(j) = self.col_lists.first(0) {
+                self.window_kill(j);
+            }
+            // L3. Column singleton.
+            if let Some(j) = self.col_lists.first(1) {
+                let e = self.win.col_entry(j, 0);
+                let (i, v) = (self.win.a_row[e] as usize, self.win.a_val[e]);
+                if self.above_tau(j, v) {
+                    self.window_pivot(i, j, e);
+                    self.col_singletons += 1;
+                } else {
+                    self.window_kill(j);
+                }
+                continue;
+            }
+            // L4. Row singleton with a pivot above τ_j.
+            let mut found = None;
+            let mut next = self.row_lists.first(1);
+            while let Some(i) = next {
+                let e = self.win.row_entry(i, 0);
+                let j = self.win.a_col[e] as usize;
+                if self.above_tau(j, self.win.a_val[e]) {
+                    found = Some((i, j, e));
+                    break;
+                }
+                next = self.row_lists.next(i);
+            }
+            let Some((i, j, e)) = found else {
+                debug_assert!(self.win.check(), "windows after the triangular phase");
+                // L4′. The bump goes to the files.
+                self.load_files();
+                return;
+            };
+            self.window_pivot(i, j, e);
+            self.row_singletons += 1;
+        }
+    }
+
+    /// Removes the dead column `j` from the windows (as [`Kernel::kill`]
+    /// does from the files).
+    fn window_kill(&mut self, j: usize) {
+        for q in 0..self.win.c_len[j] {
+            let e = self.win.col_entry(j, q);
+            self.win.remove_from_row(e);
+            let i = self.win.a_row[e] as usize;
+            self.row_lists.set(i, self.win.r_len[i]);
+        }
+        self.win.c_len[j] = 0;
+        self.col_lists.remove(j);
+        self.dead.push(j);
+    }
+
+    /// Step L6 for a singleton pivot on the entry `e = (p, c)` of the
+    /// windows: the removals of [`Kernel::pivot`] in the same order, by
+    /// Algorithm W; the `L` column or the `U` row is empty, so `S` is not
+    /// updated.
+    fn window_pivot(&mut self, p: usize, c: usize, e: usize) {
+        let piv = self.win.a_val[e];
+        let mut lcol = core::mem::take(&mut self.lcol);
+        let mut urow = core::mem::take(&mut self.urow);
+        lcol.clear();
+        urow.clear();
+        // L column, in the order of the window of c; its entries leave
+        // their rows (the window of c does not change meanwhile), then the
+        // pivot leaves row p, and column c is closed.
+        for q in 0..self.win.c_len[c] {
+            let f = self.win.col_entry(c, q);
+            if f != e {
+                lcol.push((self.win.a_row[f], self.win.a_val[f] / piv));
+                self.win.remove_from_row(f);
+            }
+        }
+        self.win.c_len[c] = 0;
+        self.col_lists.remove(c);
+        self.win.remove_from_row(e);
+        // U row, in the order of the window of p; its entries leave their
+        // columns, and row p is closed.
+        for r in 0..self.win.r_len[p] {
+            let f = self.win.row_entry(p, r);
+            self.win.remove_from_col(f);
+            urow.push((self.win.a_col[f], self.win.a_val[f]));
+        }
+        self.win.r_len[p] = 0;
+        self.row_lists.remove(p);
+        debug_assert!(
+            lcol.is_empty() || urow.is_empty(),
+            "a singleton pivot updates nothing"
+        );
+        for &(i, _) in &lcol {
+            let i = i as usize;
+            self.row_lists.set(i, self.win.r_len[i]);
+        }
+        for &(j, _) in &urow {
+            let j = j as usize;
+            self.col_lists.set(j, self.win.c_len[j]);
+        }
+        self.record_step(p, c, piv, &lcol, &urow);
+        self.lcol = lcol;
+        self.urow = urow;
+    }
+
+    /// Steps L2–L4 on the files: the triangular phase before task SX13,
+    /// kept as the reference of the tests (it runs after step L4′ on the
+    /// whole of `B`).
+    #[cfg(test)]
+    fn triangular_phase_files(&mut self) {
         loop {
             self.kill_empty_columns();
             // L3. Column singleton.
@@ -2221,22 +2664,28 @@ impl<T: Real> Kernel<T> {
             self.col_lists.set(j, self.cols.len(j));
         }
 
-        // Record the step.
+        self.record_step(p, c, piv, &lcol, &urow);
+        self.lcol = lcol;
+        self.urow = urow;
+    }
+
+    /// Step L6, last part: records the step `(p, c)`, its diagonal, its
+    /// `L` column and its `U` row.
+    fn record_step(&mut self, p: usize, c: usize, piv: T, lcol: &[(u32, T)], urow: &[(u32, T)]) {
+        let p32 = idx32(p);
         self.step_row.push(p32);
-        self.step_col.push(c32);
+        self.step_col.push(idx32(c));
         self.diag[p] = piv;
         if !lcol.is_empty() {
             self.l_pivot.push(p32);
-            for &(i, l) in &lcol {
+            for &(i, l) in lcol {
                 self.l_index.push(i);
                 self.l_value.push(l);
             }
             self.l_start.push(self.l_index.len());
         }
-        for &(j, u) in &urow {
+        for &(j, u) in urow {
             self.u_trip.push((p32, j, u));
         }
-        self.lcol = lcol;
-        self.urow = urow;
     }
 }
