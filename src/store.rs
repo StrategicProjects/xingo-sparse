@@ -183,6 +183,7 @@ impl<T: Real> LineStore<T> {
 
     /// Like [`LineStore::new`], for one file of a linked pair (Algorithm T):
     /// fill it with [`LineStore::push_linked`] only.
+    #[cfg(test)]
     pub(crate) fn new_linked(caps: &[usize]) -> Self {
         let mut s = Self::new(caps);
         s.link = vec![0; s.idx.len()];
@@ -190,14 +191,35 @@ impl<T: Real> LineStore<T> {
         s
     }
 
-    /// Like [`LineStore::new_linked`], for a file that holds a pattern only
-    /// (no values: [`LineStore::indices`] reads it, the values given to
-    /// [`LineStore::push_linked`] are dropped).
-    pub(crate) fn new_pattern_linked(caps: &[usize]) -> Self {
-        let mut s = Self::new_linked(caps);
-        s.val = Vec::new();
-        s.has_val = false;
-        s
+    /// Makes `self` one file of a linked pair (Algorithm T) with empty
+    /// lines of capacities `caps` — what [`LineStore::new_linked`] returns
+    /// — reusing its arrays: no allocation when they are large enough.
+    /// Without `values` the file holds a pattern only ([`LineStore::indices`]
+    /// reads it, the values given to [`LineStore::push_linked`] are
+    /// dropped). Fill it with [`LineStore::push_linked`] only.
+    pub(crate) fn reset_linked(&mut self, caps: &[usize], values: bool) {
+        self.start.clear();
+        let mut s = 0;
+        for &c in caps {
+            self.start.push(s);
+            s += c;
+        }
+        self.len.clear();
+        self.len.resize(caps.len(), 0);
+        self.cap.clear();
+        self.cap.extend_from_slice(caps);
+        self.idx.clear();
+        self.idx.resize(s, 0);
+        self.val.clear();
+        if values {
+            self.val.resize(s, T::ZERO);
+        }
+        self.link.clear();
+        self.link.resize(s, 0);
+        self.linked = true;
+        self.has_val = values;
+        self.live = 0;
+        self.garbage = 0;
     }
 
     /// Indices of line `l`.
@@ -517,6 +539,7 @@ pub(crate) struct CountLists {
 
 impl CountLists {
     /// `n` elements, none in a list; counts range over `0..=max_count`.
+    #[cfg(test)]
     pub(crate) fn new(n: usize, max_count: usize) -> Self {
         Self {
             head: vec![NIL; max_count + 1],
@@ -525,6 +548,18 @@ impl CountLists {
             count: vec![NIL; n],
             size: 0,
         }
+    }
+
+    /// Makes `self` what [`CountLists::new`] would return, reusing its
+    /// arrays.
+    pub(crate) fn reset(&mut self, n: usize, max_count: usize) {
+        self.head.clear();
+        self.head.resize(max_count + 1, NIL);
+        for v in [&mut self.next, &mut self.prev, &mut self.count] {
+            v.clear();
+            v.resize(n, NIL);
+        }
+        self.size = 0;
     }
 
     /// Number of elements currently in some list.

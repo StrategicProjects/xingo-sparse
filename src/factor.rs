@@ -165,6 +165,23 @@
 //! is checked after the load and after the triangular phase in debug
 //! builds.
 //!
+//! ### Work arrays kept between factorizations (task SX13)
+//! A simplex method factorizes its basis every hundred iterations or so,
+//! always of the same order `m`. The work arrays of Algorithm L — the two
+//! files of `S`, the count lists, the maps `wmap` and `lmap`, the flags
+//! `tiny`, the per-column tolerances, and the `L` column and `U` row of
+//! step L6 (before, two fresh vectors at *every pivot*) — live in a
+//! private workspace of the [`Lu`] object and are reset, not reallocated,
+//! at the next factorization: after the first one of a given size, a
+//! factorization allocates only its output (the arrays that step L7 moves
+//! into [`Factors`]) and whatever growth of the files the fill demands.
+//! Every array is reset to the state a fresh allocation had (`NIL`,
+//! `false`, empty lines with the capacities of step L1), and the layout of
+//! a file never reaches the elimination — a line is read only through its
+//! entries, in their order — so the factors are the same, bit for bit.
+//! Cloning an [`Lu`] does not copy the workspace (the clone starts with an
+//! empty one): it holds no state of the factors.
+//!
 //! ## The objects (second edition)
 //! [`Lu<T, U>`](Lu) is the factorization object of the contract: the
 //! options [`LuOptions`], the stored factors [`Factors<T>`] (the steps,
@@ -732,6 +749,9 @@ pub struct Lu<T: Real = f64, U: BasisUpdate<T> = ForrestTomlin<T>> {
     /// Relative threshold of the replay test (step R5 of Chapter 5.12);
     /// `None`: [`LuOptions::rel_pivot_tol`].
     pub(crate) refactor_pivot_tol: Option<f64>,
+    /// The work arrays of Algorithm L, kept between factorizations
+    /// (section "Work arrays kept between factorizations").
+    work: LuWork<T>,
 }
 
 impl<T: Real, U: BasisUpdate<T>> Default for Lu<T, U> {
@@ -827,6 +847,7 @@ impl<T: Real, U: BasisUpdate<T>> Lu<T, U> {
             symbolic: None,
             pre_order: None,
             refactor_pivot_tol: None,
+            work: LuWork::default(),
         }
     }
 
@@ -1090,8 +1111,8 @@ impl<T: Real, U: BasisUpdate<T>> LuFactor<T> for Lu<T, U> {
         cols.validate()?;
         self.factors.m = cols.m();
 
-        // L1. Load.
-        let mut k = Kernel::load(cols, self.opts);
+        // L1. Load (into the work arrays of the previous factorization).
+        let mut k = Kernel::load(cols, self.opts, core::mem::take(&mut self.work));
         // L2–L4. Triangular phase.
         k.triangular_phase();
         match self.pre_order {
@@ -1101,7 +1122,9 @@ impl<T: Real, U: BasisUpdate<T>> LuFactor<T> for Lu<T, U> {
             Some(PreOrder::Colamd) => k.preordered_phase(),
         }
         // L7. Finish.
-        self.finish(k.into_elim())
+        let (elim, work) = k.into_parts();
+        self.work = work;
+        self.finish(elim)
     }
 
     fn refactorize_same_pattern<C: ColumnSource<T>>(&mut self, cols: &C) -> Result<(), LuError> {
@@ -1418,6 +1441,66 @@ impl<T: Real> Factors<T> {
     }
 }
 
+/// The work arrays of Algorithm L that outlive a factorization (section
+/// "Work arrays kept between factorizations"): every one is reset by
+/// [`Kernel::load`] to the state of a fresh allocation.
+struct LuWork<T: Real> {
+    /// Line counts and capacities of step L1.
+    col_len: Vec<usize>,
+    row_len: Vec<usize>,
+    caps: Vec<usize>,
+    col_tau: Vec<T>,
+    col_eps: Vec<T>,
+    cols: LineStore<T>,
+    rows: LineStore<T>,
+    col_lists: CountLists,
+    row_lists: CountLists,
+    wmap: Vec<usize>,
+    lmap: Vec<usize>,
+    tiny: Vec<bool>,
+    tw: Vec<usize>,
+    cancelled: Vec<(usize, u32)>,
+    lcol: Vec<(u32, T)>,
+    urow: Vec<(u32, T)>,
+}
+
+impl<T: Real> Default for LuWork<T> {
+    fn default() -> Self {
+        Self {
+            col_len: Vec::new(),
+            row_len: Vec::new(),
+            caps: Vec::new(),
+            col_tau: Vec::new(),
+            col_eps: Vec::new(),
+            cols: LineStore::default(),
+            rows: LineStore::default(),
+            col_lists: CountLists::default(),
+            row_lists: CountLists::default(),
+            wmap: Vec::new(),
+            lmap: Vec::new(),
+            tiny: Vec::new(),
+            tw: Vec::new(),
+            cancelled: Vec::new(),
+            lcol: Vec::new(),
+            urow: Vec::new(),
+        }
+    }
+}
+
+/// A clone starts with an empty workspace: it holds no state of the
+/// factors, only room.
+impl<T: Real> Clone for LuWork<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl<T: Real> core::fmt::Debug for LuWork<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LuWork").finish_non_exhaustive()
+    }
+}
+
 /// The active submatrix and the factors under construction (Algorithm L).
 struct Kernel<T: Real> {
     m: usize,
@@ -1445,9 +1528,17 @@ struct Kernel<T: Real> {
     /// Column `j` may still hold a negligible entry of `B` itself
     /// (`|b_ij| ≤ ε_drop`), so its next update scans it whole.
     tiny: Vec<bool>,
-    /// Work arrays of step L6 (kept to avoid an allocation per pivot).
+    /// Work arrays of step L6 (kept to avoid an allocation per pivot):
+    /// twin hints / positions in a column, cancelled entries, the `L`
+    /// column and the `U` row of the pivot.
     tw: Vec<usize>,
     cancelled: Vec<(usize, u32)>,
+    lcol: Vec<(u32, T)>,
+    urow: Vec<(u32, T)>,
+    /// Arrays of step L1 kept only for their room.
+    col_len: Vec<usize>,
+    row_len: Vec<usize>,
+    caps: Vec<usize>,
     nnz_basis: usize,
     max_basis: T,
     step_row: Vec<u32>,
@@ -1505,12 +1596,33 @@ impl<T: Real> Candidate<T> {
 
 impl<T: Real> Kernel<T> {
     /// Step L1.
-    fn load<C: ColumnSource<T>>(basis: &C, opts: LuOptions) -> Self {
+    #[allow(clippy::too_many_lines)] // step L1 and the reset of the work arrays
+    fn load<C: ColumnSource<T>>(basis: &C, opts: LuOptions, work: LuWork<T>) -> Self {
         let m = basis.m();
         let abs_tol = T::from_f64(opts.abs_pivot_tol);
         let drop_tol = T::from_f64(opts.drop_tol);
-        let mut col_len = vec![0_usize; m];
-        let mut row_len = vec![0_usize; m];
+        let LuWork {
+            mut col_len,
+            mut row_len,
+            mut caps,
+            mut col_tau,
+            mut col_eps,
+            mut cols,
+            mut rows,
+            mut col_lists,
+            mut row_lists,
+            mut wmap,
+            mut lmap,
+            mut tiny,
+            mut tw,
+            mut cancelled,
+            mut lcol,
+            mut urow,
+        } = work;
+        for v in [&mut col_len, &mut row_len] {
+            v.clear();
+            v.resize(m, 0);
+        }
         for (k, len) in col_len.iter_mut().enumerate() {
             basis.for_each_entry(k, |i, _| {
                 *len += 1;
@@ -1518,21 +1630,25 @@ impl<T: Real> Kernel<T> {
             });
         }
         // τ_j and ε_j from β_j (TolScale::Column only).
-        let (col_tau, col_eps): (Vec<T>, Vec<T>) = match opts.tol_scale {
-            TolScale::Absolute => (Vec::new(), Vec::new()),
-            TolScale::Column => (0..m)
-                .map(|k| {
-                    let mut beta = T::ZERO;
-                    basis.for_each_entry(k, |_, v| beta = beta.max(v.abs()));
-                    (abs_tol * beta, drop_tol * beta)
-                })
-                .unzip(),
-        };
-        let caps = |v: &[usize]| v.iter().map(|&n| n + 4).collect::<Vec<_>>();
-        let mut cols = LineStore::new_linked(&caps(&col_len));
-        let mut rows = LineStore::new_pattern_linked(&caps(&row_len));
+        col_tau.clear();
+        col_eps.clear();
+        if opts.tol_scale == TolScale::Column {
+            for k in 0..m {
+                let mut beta = T::ZERO;
+                basis.for_each_entry(k, |_, v| beta = beta.max(v.abs()));
+                col_tau.push(abs_tol * beta);
+                col_eps.push(drop_tol * beta);
+            }
+        }
+        caps.clear();
+        caps.extend(col_len.iter().map(|&n| n + 4));
+        cols.reset_linked(&caps, true);
+        caps.clear();
+        caps.extend(row_len.iter().map(|&n| n + 4));
+        rows.reset_linked(&caps, false);
         let mut max_basis = T::ZERO;
-        let mut tiny = vec![false; m];
+        tiny.clear();
+        tiny.resize(m, false);
         for (k, tiny_k) in tiny.iter_mut().enumerate() {
             let eps_k = col_eps.get(k).copied().unwrap_or(drop_tol);
             basis.for_each_entry(k, |i, v| {
@@ -1544,8 +1660,16 @@ impl<T: Real> Kernel<T> {
             });
         }
         debug_assert_eq!(check_links(&cols, &rows, true), Ok(()));
-        let mut col_lists = CountLists::new(m, m);
-        let mut row_lists = CountLists::new(m, m);
+        col_lists.reset(m, m);
+        row_lists.reset(m, m);
+        for v in [&mut wmap, &mut lmap] {
+            v.clear();
+            v.resize(m, NIL);
+        }
+        tw.clear();
+        cancelled.clear();
+        lcol.clear();
+        urow.clear();
         for j in 0..m {
             col_lists.insert(j, cols.len(j));
         }
@@ -1565,11 +1689,16 @@ impl<T: Real> Kernel<T> {
             rows,
             col_lists,
             row_lists,
-            wmap: vec![NIL; m],
-            lmap: vec![NIL; m],
+            wmap,
+            lmap,
             tiny,
-            tw: Vec::new(),
-            cancelled: Vec::new(),
+            tw,
+            cancelled,
+            lcol,
+            urow,
+            col_len,
+            row_len,
+            caps,
             max_basis,
             step_row: Vec::with_capacity(m),
             step_col: Vec::with_capacity(m),
@@ -1586,9 +1715,28 @@ impl<T: Real> Kernel<T> {
         }
     }
 
-    /// The output fields, moved (step L7 reads nothing else).
-    fn into_elim(self) -> Elim<T> {
-        Elim {
+    /// The output fields, moved (step L7 reads nothing else), and the
+    /// work arrays, for the next factorization.
+    fn into_parts(self) -> (Elim<T>, LuWork<T>) {
+        let work = LuWork {
+            col_len: self.col_len,
+            row_len: self.row_len,
+            caps: self.caps,
+            col_tau: self.col_tau,
+            col_eps: self.col_eps,
+            cols: self.cols,
+            rows: self.rows,
+            col_lists: self.col_lists,
+            row_lists: self.row_lists,
+            wmap: self.wmap,
+            lmap: self.lmap,
+            tiny: self.tiny,
+            tw: self.tw,
+            cancelled: self.cancelled,
+            lcol: self.lcol,
+            urow: self.urow,
+        };
+        let elim = Elim {
             nnz_basis: self.nnz_basis,
             max_basis: self.max_basis,
             col_singletons: self.col_singletons,
@@ -1603,7 +1751,8 @@ impl<T: Real> Kernel<T> {
             l_value: self.l_value,
             u_trip: self.u_trip,
             dead: self.dead,
-        }
+        };
+        (elim, work)
     }
 
     /// Step L5′: the bump in the COLAMD order of its columns, each column
@@ -1996,9 +2145,10 @@ impl<T: Real> Kernel<T> {
         let mut tw = std::mem::take(&mut self.tw);
         tw.clear();
         let mut r_p = NIL;
-        let lcol: Vec<(u32, T)> = {
+        let mut lcol = core::mem::take(&mut self.lcol);
+        lcol.clear();
+        {
             let (idx, val) = self.cols.line(c);
-            let mut lcol = Vec::with_capacity(idx.len().saturating_sub(1));
             for (q, (&i, &v)) in idx.iter().zip(val).enumerate() {
                 if i == p32 {
                     r_p = self.cols.link(c, q);
@@ -2007,8 +2157,7 @@ impl<T: Real> Kernel<T> {
                     tw.push(self.cols.link(c, q));
                 }
             }
-            lcol
-        };
+        }
         debug_assert_ne!(r_p, NIL, "the pivot entry is in its column");
         // Column c leaves the row file through the links (Algorithm T), in
         // the order of before: the other rows first, then row p.
@@ -2031,7 +2180,8 @@ impl<T: Real> Kernel<T> {
         // U row: the other entries of row p, removed from their columns
         // through the links (which leaves row p itself unchanged); row p is
         // cleared afterwards.
-        let mut urow = Vec::with_capacity(self.rows.len(p));
+        let mut urow = core::mem::take(&mut self.urow);
+        urow.clear();
         for r in 0..self.rows.len(p) {
             let j = self.rows.index_at(p, r) as usize;
             let q = self
@@ -2077,14 +2227,16 @@ impl<T: Real> Kernel<T> {
         self.diag[p] = piv;
         if !lcol.is_empty() {
             self.l_pivot.push(p32);
-            for (i, l) in lcol {
+            for &(i, l) in &lcol {
                 self.l_index.push(i);
                 self.l_value.push(l);
             }
             self.l_start.push(self.l_index.len());
         }
-        for (j, u) in urow {
+        for &(j, u) in &urow {
             self.u_trip.push((p32, j, u));
         }
+        self.lcol = lcol;
+        self.urow = urow;
     }
 }

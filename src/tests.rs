@@ -2467,6 +2467,142 @@ fn condition_estimate_reads_the_factor_only() {
 }
 
 // ---------------------------------------------------------------------------
+// SX13 — the triangular phase and the work arrays: the same factors, bit for bit.
+// ---------------------------------------------------------------------------
+
+/// Everything a factorization stores, as bits and in its storage order:
+/// the pivot sequence, `L` (etas in order), the diagonal, `U` by rows and
+/// by columns (each line in its order), and the counts of the phases. Two
+/// factors with the same fingerprint solve with the same bits.
+fn fingerprint(f: &LuF64) -> Vec<u64> {
+    let fs = &f.factors;
+    let mut out: Vec<u64> = Vec::new();
+    let s = f.stats();
+    out.extend(
+        [
+            s.m,
+            s.nnz_basis,
+            s.col_singletons,
+            s.row_singletons,
+            s.markowitz_pivots,
+            s.nnz_l,
+            s.nnz_u,
+        ]
+        .map(|n| n as u64),
+    );
+    out.extend([s.max_basis.to_bits(), s.max_u.to_bits(), s.growth.to_bits()]);
+    out.extend(fs.step_row.iter().map(|&p| u64::from(p)));
+    out.extend(fs.step_col.iter().map(|&q| u64::from(q)));
+    out.extend(fs.l_start.iter().map(|&k| k as u64));
+    out.extend(fs.l_pivot.iter().map(|&p| u64::from(p)));
+    out.extend(fs.l_index.iter().map(|&i| u64::from(i)));
+    out.extend(fs.l_value.iter().map(|v| v.to_bits()));
+    out.extend(fs.diag.iter().map(|v| v.to_bits()));
+    for store in [&fs.u_rows, &fs.u_cols] {
+        for l in 0..fs.m {
+            let (idx, val) = store.line(l);
+            out.push(idx.len() as u64);
+            out.extend(idx.iter().map(|&i| u64::from(i)));
+            out.extend(val.iter().map(|v| v.to_bits()));
+        }
+    }
+    out
+}
+
+/// The outcome of a factorization: the fingerprint, or the error (with
+/// the dead positions and the rows without pivot) and the counts.
+fn outcome(f: &LuF64, r: Result<(), LuError>) -> (Result<Vec<u64>, LuError>, [usize; 3]) {
+    let s = f.stats();
+    let counts = [s.col_singletons, s.row_singletons, s.markowitz_pivots];
+    (r.map(|()| fingerprint(f)), counts)
+}
+
+/// A basis that exercises every branch of Algorithm L: the generated
+/// shapes, plus (by `twist`) a duplicated column (structurally singular),
+/// a column scaled below `τ_abs` (dead in L3 or in the search), entries
+/// below `ε_drop` (the `tiny` columns) and a row whose only entry is too
+/// small to be a row singleton.
+fn sx13_matrix(rng: &mut Rng, m: usize, kind: usize, twist: usize) -> CscMatrix {
+    let shape = [SPARSE, DENSE, QUASI_TRIANGULAR, SLACK, TRIANGULAR][kind % 5];
+    let (a, basis) = gen_basis(rng, m, shape, 0);
+    let mut t: Vec<(Row, Col, f64)> = Vec::new();
+    for (k, c) in basis.iter().enumerate() {
+        c.for_each_entry(&a, |i, v| {
+            t.push((Row::from_usize(i as usize), Col::from_usize(k), v));
+        });
+    }
+    if m >= 2 {
+        let (p, q) = (rng.below(m), rng.below(m));
+        match twist % 5 {
+            1 if p != q => {
+                // Column q becomes a copy of column p.
+                t.retain(|&(_, j, _)| j.index() != q);
+                let copy: Vec<_> = t
+                    .iter()
+                    .filter(|&&(_, j, _)| j.index() == p)
+                    .map(|&(i, _, v)| (i, Col::from_usize(q), v))
+                    .collect();
+                t.extend(copy);
+            }
+            2 => {
+                // Column p below the absolute pivot tolerance.
+                for e in &mut t {
+                    if e.1.index() == p {
+                        e.2 *= 1e-12;
+                    }
+                }
+            }
+            3 => {
+                // Some entries below the drop tolerance.
+                for e in &mut t {
+                    if rng.chance(1, 6) {
+                        e.2 *= 1e-16;
+                    }
+                }
+            }
+            4 => {
+                // Row p: tiny everywhere.
+                for e in &mut t {
+                    if e.0.index() == p {
+                        e.2 *= 1e-12;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    CscMatrix::from_triplets(m, m, &t).unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(96)))]
+
+    /// SX13: the work arrays kept between factorizations change nothing.
+    /// One factor that has already factorized other matrices (of other
+    /// orders, singular ones included) gives, bit for bit, the factors and
+    /// the errors of a fresh factor, with either pre-order of the bump.
+    #[test]
+    fn reused_work_arrays_give_the_same_factors(
+        seed in any::<u64>(),
+        sizes in proptest::collection::vec((1_usize..45, 0_usize..5, 0_usize..5), 1..6),
+        colamd in any::<bool>(),
+    ) {
+        let mut rng = Rng::new(seed);
+        let pre = colamd.then_some(PreOrder::Colamd);
+        let mut reused = LuF64::default();
+        reused.set_pre_order(pre);
+        for &(m, kind, twist) in &sizes {
+            let a = sx13_matrix(&mut rng, m, kind, twist);
+            let mut fresh = LuF64::default();
+            fresh.set_pre_order(pre);
+            let r_fresh = fresh.factorize(&a);
+            let r_reused = reused.factorize(&a);
+            prop_assert_eq!(outcome(&fresh, r_fresh), outcome(&reused, r_reused));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Generators of KKT systems (Chapters 5.15 and 5.17).
 // ---------------------------------------------------------------------------
 
