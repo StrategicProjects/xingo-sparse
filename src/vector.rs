@@ -56,6 +56,19 @@
 //! of a plain scan is mispredicted about half of the time; the result is the
 //! same pattern in the same order (task SX7).
 //!
+//! *Scatter in sparse mode* (`scatter`, the row-wise pivot row of the
+//! simplex method) applies Algorithm S with the same device (task SX12):
+//! for each `k`, the index `ι_k` is written at the next free slot of the
+//! pattern, which advances by one only if `mark[ι_k]` was false; the mark
+//! is then set and `val[ι_k] ← val[ι_k] + α ν_k`. The pattern first grows
+//! by `len(ι)` slots (zeros) so that the write is always in bounds, and is
+//! truncated to the slots taken at the end. A new index lands at the slot
+//! S1 would have pushed it to and a repeated one is overwritten by the
+//! next write, so the pattern, its order and the values are those of
+//! Algorithm S applied entry by entry; the branch on `mark[ι_k]`, which a
+//! row of a sparse matrix scattered into a half-filled pattern
+//! mispredicts often, is gone.
+//!
 //! ## Invariants
 //! (V1) `val.len() = mark.len() = size`.
 //! (V2) Sparse mode: the entries of `P` are distinct and `< size`;
@@ -225,9 +238,26 @@ impl<T: Real> SparseVec<T> {
             val.len(),
             "scatter: index and value lengths differ"
         );
-        for (&i, &v) in idx.iter().zip(val) {
-            self.add(i, alpha * v);
+        if !self.sparse {
+            for (&i, &v) in idx.iter().zip(val) {
+                self.val[i as usize] += alpha * v;
+            }
+            return;
         }
+        // Branch-free Algorithm S (see the module documentation): every
+        // index is written at slot `count`, which advances only past an
+        // index not yet marked.
+        let mut count = self.idx.len();
+        self.idx.resize(count + idx.len(), 0);
+        for (&i, &v) in idx.iter().zip(val) {
+            let iu = i as usize;
+            let new = !self.mark[iu];
+            self.idx[count] = i;
+            self.mark[iu] = true;
+            count += usize::from(new);
+            self.val[iu] += alpha * v;
+        }
+        self.idx.truncate(count);
     }
 
     /// `y ← y + α x`. Uses the pattern of `x` when it has one, and a dense
@@ -606,6 +636,34 @@ mod tests {
             yd.rebuild_pattern();
             prop_assert!(yd.check_invariants().is_ok());
             prop_assert_eq!(yd.count(), gathered(&ys).len());
+        }
+
+        /// The branch-free `scatter` (task SX12) is Algorithm S applied
+        /// entry by entry: same pattern in the same order, same bits.
+        #[test]
+        fn scatter_is_algorithm_s((n, ops) in ops(), dense in any::<bool>()) {
+            let mut ys = SparseVec::new(n);
+            let mut ya = SparseVec::new(n);
+            if dense {
+                ys.make_dense();
+                ya.make_dense();
+            }
+            for op in &ops {
+                if let Op::Scatter(a, p) = op {
+                    let (i, v): (Vec<u32>, Vec<f64>) = p.iter().copied().unzip();
+                    ys.scatter(*a, &i, &v);
+                    for (&i, &v) in i.iter().zip(&v) {
+                        ya.add(i, a * v);
+                    }
+                } else {
+                    apply(&mut ys, op, DROP);
+                    apply(&mut ya, op, DROP);
+                }
+                prop_assert!(ys.check_invariants().is_ok(), "{:?}", ys.check_invariants());
+                prop_assert_eq!(ys.pattern(), ya.pattern());
+                let bits = |y: &SparseVec| y.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                prop_assert_eq!(bits(&ys), bits(&ya));
+            }
         }
     }
 }
