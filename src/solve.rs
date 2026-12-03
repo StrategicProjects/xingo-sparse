@@ -56,19 +56,38 @@
 //!     `y_p ← y_p − Σ_k μ_k y_{p_k}`. The vector `y` now holds the *spike*
 //!     `R L⁻¹ b` — recorded by [`crate::LuFactor::ftran_for_update`].
 //! F3. [U.] For the steps `s` in decreasing order, with pivot `(p_s, q_s)`:
-//!     `x_{q_s} ← y_{p_s} / u_{p_s q_s}`; if nonzero, `y_i ← y_i − u_{i q_s}
-//!     x_{q_s}` for the entries of column `q_s` of `U` (all in rows of earlier
-//!     steps).
+//!     `x_{q_s} ← y_{p_s} / u_{p_s q_s}` (`y_{p_s} · u_{p_s q_s}` if
+//!     `y_{p_s} = 0`, see below); if nonzero,
+//!     `y_i ← y_i − u_{i q_s} x_{q_s}` for the entries of column `q_s` of `U`
+//!     (all in rows of earlier steps).
 //!
 //! ## Algorithm B (dense BTRAN: solve `Bᵀ y = c`)
 //! B1. [Uᵀ.] For the steps `s` in increasing order:
-//!     `w_{p_s} ← c_{q_s} / u_{p_s q_s}`;
+//!     `w_{p_s} ← c_{q_s} / u_{p_s q_s}` (`c_{q_s} · u_{p_s q_s}` if
+//!     `c_{q_s} = 0`, see below), `c_{q_s} ← 0`;
 //!     if nonzero, `c_j ← c_j − u_{p_s j} w_{p_s}` for the entries of row
 //!     `p_s` of `U` (all in positions of later steps).
 //! B2. [Rᵀ.] For each row eta in *reverse* creation order (target `p`): if
 //!     `w_p ≠ 0`, `w_{p_k} ← w_{p_k} − μ_k w_p`.
 //! B3. [Lᵀ.] For each `L` eta in *reverse* pivot order (pivot row `p`):
 //!     `w_p ← w_p − Σ_i l_ip w_i`. Then `y = w`.
+//!
+//! *Zeros before the division* (task SX12). F3 and B1 test `y_{p_s}`
+//! (resp. `c_{q_s}`) for an exact zero *before* dividing by the pivot
+//! `u = u_{p_s q_s}`. A zero takes no division and no column (row) of `U`:
+//! the result entry gets `y_{p_s} · u`, which for a zero numerator and a
+//! finite nonzero `u` is the very zero `y_{p_s} / u` (IEEE 754: both are
+//! zeros whose sign is the exclusive or of the signs of the operands), so
+//! every bit of the result, signed zeros included, is unchanged. The
+//! product is off the path to the branch, which now depends on the loaded
+//! value only; the test after the division stays, for a quotient that
+//! underflows. On the dense results of the simplex method most steps meet
+//! a zero (78–84 % of the F3 steps of `satellites2` and `temuka`, task
+//! SX11), and the division sat on the path to the only branch of the step
+//! (HiGHS's `ftranU` also tests the value before dividing). Leaving the
+//! entry at the `+0` of the work array instead, as HiGHS does, changes the
+//! sign of zeros of the result — seen in the `x` and `y` written by the
+//! solver on Netlib, with the same iterations — so it is not done.
 //!
 //! Correctness: F1–F3 apply `L⁻¹`, `R_t ⋯ R_1` and `U⁻¹` (with the
 //! permutations implicit in the indexing) to `b`; B1–B3 apply the
@@ -548,14 +567,22 @@ impl<T: Real> Factors<T> {
 
     /// Step F3: on entry `y` is indexed by rows, on exit by positions; `x`
     /// is a zero scratch array of length `m`, zero again on exit.
-    fn solve_u(&self, y: &mut [T], x: &mut [T]) {
+    pub(crate) fn solve_u(&self, y: &mut [T], x: &mut [T]) {
         for s in (0..self.step_row.len()).rev() {
             let (p, q) = (self.step_row[s], self.step_col[s]);
             if p == VACANT {
                 continue;
             }
             let (p, q) = (p as usize, q as usize);
-            let x_q = y[p] / self.diag[p];
+            // Test before dividing (see "Zeros before the division"): a
+            // zero y_p gives the signed zero y_p / u_pq = y_p · u_pq.
+            let (y_p, u_pq) = (y[p], self.diag[p]);
+            if is_exact_zero(y_p) {
+                debug_assert!(u_pq.is_finite() && !is_exact_zero(u_pq));
+                x[q] = y_p * u_pq;
+                continue;
+            }
+            let x_q = y_p / u_pq;
             x[q] = x_q;
             if is_exact_zero(x_q) {
                 continue;
@@ -572,7 +599,62 @@ impl<T: Real> Factors<T> {
 
     /// Step B1: `c` is indexed by positions (and left zero); the result is
     /// written into the zero row-indexed array `w`.
-    fn solve_ut(&self, c: &mut [T], w: &mut [T]) {
+    pub(crate) fn solve_ut(&self, c: &mut [T], w: &mut [T]) {
+        for s in 0..self.step_row.len() {
+            let (p, q) = (self.step_row[s], self.step_col[s]);
+            if p == VACANT {
+                continue;
+            }
+            let (p, q) = (p as usize, q as usize);
+            let c_q = c[q];
+            c[q] = T::ZERO;
+            // Test before dividing (see "Zeros before the division"): a
+            // zero c_q gives the signed zero c_q / u_pq = c_q · u_pq.
+            let u_pq = self.diag[p];
+            if is_exact_zero(c_q) {
+                debug_assert!(u_pq.is_finite() && !is_exact_zero(u_pq));
+                w[p] = c_q * u_pq;
+                continue;
+            }
+            let w_p = c_q / u_pq;
+            w[p] = w_p;
+            if is_exact_zero(w_p) {
+                continue;
+            }
+            let (idx, val) = self.u_rows.line(p);
+            for (&j, &u) in idx.iter().zip(val) {
+                c[j as usize] -= u * w_p;
+            }
+        }
+    }
+
+    /// Step F3 as before task SX12 (divide first): the reference of the
+    /// test that the test before the division keeps every bit.
+    #[cfg(test)]
+    pub(crate) fn solve_u_reference(&self, y: &mut [T], x: &mut [T]) {
+        for s in (0..self.step_row.len()).rev() {
+            let (p, q) = (self.step_row[s], self.step_col[s]);
+            if p == VACANT {
+                continue;
+            }
+            let (p, q) = (p as usize, q as usize);
+            let x_q = y[p] / self.diag[p];
+            x[q] = x_q;
+            if is_exact_zero(x_q) {
+                continue;
+            }
+            let (idx, val) = self.u_cols.line(q);
+            for (&i, &u) in idx.iter().zip(val) {
+                y[i as usize] -= u * x_q;
+            }
+        }
+        y.copy_from_slice(x);
+        x.fill(T::ZERO);
+    }
+
+    /// Step B1 as before task SX12 (divide first).
+    #[cfg(test)]
+    pub(crate) fn solve_ut_reference(&self, c: &mut [T], w: &mut [T]) {
         for s in 0..self.step_row.len() {
             let (p, q) = (self.step_row[s], self.step_col[s]);
             if p == VACANT {

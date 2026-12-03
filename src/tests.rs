@@ -725,6 +725,55 @@ proptest! {
         prop_assert_eq!(f.update_stats().n_etas <= f.update_stats().updates, true);
     }
 
+    /// Task SX12: steps F3 and B1 with the test before the division give
+    /// the same bits as dividing first — signed zeros included — on fresh
+    /// and updated factors, for right-hand sides full of `+0` and `−0`.
+    #[test]
+    fn zero_test_before_division_keeps_every_bit(m in 2_usize..30, kind in 0_usize..4, k in 0_usize..12, seed in any::<u64>()) {
+        let mut rng = Rng::new(seed);
+        let (a, mut basis) = gen_basis(&mut rng, m, shape_of(kind), m);
+        let opts = LuOptions { refactor_interval: 1000, fill_factor: 1e6, ..LuOptions::default() };
+        let mut f = LuF64::new(opts);
+        fz(&mut f, &basis, &a).unwrap();
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for step in 0..=k {
+            let rhs: Vec<f64> = (0..m)
+                .map(|_| match rng.below(4) {
+                    0 => 0.0,
+                    1 => -0.0,
+                    _ => rng.nonzero(5),
+                })
+                .collect();
+            let fs = &f.factors;
+            let (mut y, mut x) = (rhs.clone(), vec![0.0; m]);
+            fs.solve_u(&mut y, &mut x);
+            let (mut y_ref, mut x_ref) = (rhs.clone(), vec![0.0; m]);
+            fs.solve_u_reference(&mut y_ref, &mut x_ref);
+            prop_assert_eq!(bits(&y), bits(&y_ref), "F3, step {}", step);
+            prop_assert_eq!(bits(&x), bits(&x_ref));
+            let (mut c, mut w) = (rhs.clone(), vec![0.0; m]);
+            fs.solve_ut(&mut c, &mut w);
+            let (mut c_ref, mut w_ref) = (rhs.clone(), vec![0.0; m]);
+            fs.solve_ut_reference(&mut c_ref, &mut w_ref);
+            prop_assert_eq!(bits(&w), bits(&w_ref), "B1, step {}", step);
+            prop_assert_eq!(bits(&c), bits(&c_ref));
+            let cand = if rng.chance(3, 4) {
+                ColumnRef::Structural(Col::from_usize(a.n_cols() - m + rng.below(m)))
+            } else {
+                ColumnRef::Logical(Row::from_usize(rng.below(m)), Sign::Plus)
+            };
+            if basis.iter().any(|c| match (c, &cand) {
+                (ColumnRef::Logical(i, _), ColumnRef::Logical(j, _)) => i == j,
+                _ => *c == cand,
+            }) {
+                continue;
+            }
+            let (r, out) = exchange(&mut f, &mut rng, &a, cand);
+            prop_assert_eq!(out.unwrap(), UpdateOutcome::Updated);
+            basis[r] = cand;
+        }
+    }
+
     /// P1.2: an exchange that makes the basis singular is detected, and the
     /// factor still represents the old basis.
     #[test]
