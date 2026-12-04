@@ -93,6 +93,51 @@
 //! permutations implicit in the indexing) to `b`; B1–B3 apply the
 //! transposes in the opposite order.
 //!
+//! ## Algorithm FF (two dense FTRANs in one sweep; task SX15)
+//! The dual simplex method solves, in the same iteration and with the same
+//! factors, `α_q = B⁻¹ a_q` (for the update) and `τ = B⁻¹ ρ_r` (for the
+//! dual steepest-edge weights). When both go by Algorithm F, each sweep
+//! over `L` and `U` can serve the two right-hand sides `a` (for update)
+//! and `b` (plain): a step's record (pivot, diagonal, column extent) and
+//! its column are read once and applied to whichever vector needs them.
+//! FF1. [L.] For each `L` eta in pivot order (pivot row `p`): with
+//!      `a_p = y^a_p`, `b_p = y^b_p` read before the column, apply the
+//!      column to `y^a` if `a_p ≠ 0` and to `y^b` if `b_p ≠ 0` (one pass
+//!      over the column when both are nonzero).
+//! FF2. [R.] Step F2 on `y^a`; record the spike of `y^a`; step F2 on
+//!      `y^b`. (The row etas cost < 0.1 % of the FTRANs, task SX11: they
+//!      are not fused.)
+//! FF3. [U.] For the steps `s` in decreasing order: step F3 for `y^a` (into
+//!      the scratch `x^a`) and for `y^b` (into `x^b`), with `p_s`, `q_s`,
+//!      `u_{p_s q_s}` loaded once, and one pass over column `q_s` of `U`
+//!      for the vectors whose `x_{q_s}` is nonzero.
+//! FF4. Move `x^a`, `x^b` into the results and rebuild both patterns.
+//!
+//! *Same bits.* The two vectors never read each other: every operation of
+//! FF1–FF3 on `y^a` (resp. `y^b`) reads only `y^a` (resp. `y^b`) and the
+//! factors, and the factors are not modified in between. For each vector
+//! FF performs exactly the operations of Algorithm F, with the same
+//! operands, in the same order (the steps and the column entries are
+//! visited in the same order; within one column entry the two updates
+//! touch different arrays). So each result equals, bit for bit, signed
+//! zeros included, the result of its own Algorithm F; and the spike is
+//! recorded from the same `y^a` after F2. The choice dense × hypersparse
+//! is made per vector by the alternation policy, with the averages of its
+//! own kind, before either solve (solving `a` changes only the average of
+//! the FTRAN-for-update kind, never that of `b`'s kind), so it is the
+//! choice the two calls in sequence would make. FF runs only when both
+//! choices are dense; otherwise the two solves run one after the other.
+//!
+//! *Deferred bookkeeping of `b`.* In the simplex method `τ` is computed
+//! only when the pivot check on `α_q[r]` passes (or fails on fresh factors
+//! without a tiny pivot). FF computes `τ` before that check is known, so
+//! the caller passes a predicate on the finished `α_q`; the statistics and
+//! the moving average of `b`'s kind are recorded only when it holds. Thus
+//! every later choice dense × hypersparse is the one of the sequential
+//! code, and a discarded `b` leaves no trace beyond its own (overwritten)
+//! value. In the non-fused case the predicate is evaluated before `b` is
+//! solved and a discarded `b` is not solved at all.
+//!
 //! ## Algorithm D (reach: depth-first search, Gilbert & Peierls)
 //! Given a graph `G` and a set `S` of start nodes, produce the nodes
 //! reachable from `S` in a *topological* order (every arc `a → b` between
@@ -205,6 +250,9 @@
 //!      operations except for the order of independent updates (and
 //!      HB6, which sums the terms of B3 one at a time): their results agree
 //!      to rounding (property test: relative error ≤ 1e-12).
+//! (V4) Algorithm FF returns, for each of its vectors, the bits of
+//!      Algorithm F on that vector alone (debug builds recompute both by
+//!      Algorithm F and compare `to_bits`).
 //!
 //! ## Complexity
 //! Dense: `O(m + nnz(L) + nnz(U) + nnz(etas))`. Hypersparse:
@@ -225,6 +273,8 @@
 
 use crate::SparseVec;
 use crate::factor::{Factors, Lu, VACANT, idx32};
+#[cfg(debug_assertions)]
+use crate::real::same_bits;
 use crate::real::{Real, is_exact_zero, lt};
 use crate::update::BasisUpdate;
 
@@ -364,6 +414,17 @@ impl<T: Real> Workspace<T> {
     }
 }
 
+/// The two vectors have the same pattern and the same bits in every
+/// entry (invariant (V4)).
+#[cfg(debug_assertions)]
+fn same_vec<T: Real>(x: &SparseVec<T>, y: &SparseVec<T>) -> bool {
+    x.pattern() == y.pattern()
+        && x.values()
+            .iter()
+            .zip(y.values())
+            .all(|(&u, &v)| same_bits(u, v))
+}
+
 /// Algorithm D: the nodes reachable from `seeds` in the graph whose
 /// successors of `v` are `adj(v)` are appended to `post` in postorder
 /// (read it backwards for a topological order). Uses the current stamp:
@@ -428,6 +489,67 @@ impl<T: Real, U: BasisUpdate<T>> Lu<T, U> {
             self.factors.spike_valid = true;
         }
         self.record(kind, hyper, rhs_density, rhs.density());
+    }
+
+    /// `a ← B⁻¹ a` as [`LuFactor::ftran_for_update`](crate::LuFactor)
+    /// (recording the spike) and, when `keep_b` holds on the finished `a`,
+    /// `b ← B⁻¹ b` as [`LuFactor::ftran`](crate::LuFactor) — the two calls in
+    /// sequence, bit for bit, but by Algorithm FF (one sweep over the
+    /// factors) when both would go dense. Returns `keep_b(a)`; when it is
+    /// `false`, `b` holds an unspecified value (a valid vector of size
+    /// `m`) and no statistic of `b` was recorded (see "Deferred
+    /// bookkeeping" in the module documentation).
+    ///
+    /// Not part of the stable API: the entry point of the dual simplex
+    /// method's step D5 (task SX15).
+    ///
+    /// # Panics
+    /// As [`Lu::ftran_kind`], for either vector.
+    #[doc(hidden)]
+    pub fn ftran_for_update_pair(
+        &mut self,
+        a: &mut SparseVec<T>,
+        b: &mut SparseVec<T>,
+        keep_b: impl FnOnce(&SparseVec<T>) -> bool,
+    ) -> bool {
+        self.factors.assert_ready(a);
+        self.factors.assert_ready(b);
+        // Both choices before either solve: solving `a` moves only the
+        // average of its own kind.
+        let hyper_a = self.use_hyper(a, Kind::FtranUpdate);
+        let hyper_b = self.use_hyper(b, Kind::Ftran);
+        if hyper_a || hyper_b {
+            self.ftran_kind(a, Kind::FtranUpdate);
+            if !keep_b(a) {
+                return false;
+            }
+            self.ftran_kind(b, Kind::Ftran);
+            return true;
+        }
+        // FF1–FF4.
+        let (rhs_a, rhs_b) = (a.density(), b.density());
+        #[cfg(debug_assertions)]
+        let (a0, b0) = (a.clone(), b.clone());
+        let mut ws = std::mem::take(&mut self.factors.ws);
+        self.factors.ftran_dense_pair(&self.update, a, b, &mut ws);
+        // (V4): each result is that of Algorithm F alone.
+        #[cfg(debug_assertions)]
+        {
+            let (mut a1, mut b1) = (a0, b0);
+            self.factors
+                .ftran_dense(&self.update, &mut a1, &mut ws, false);
+            self.factors
+                .ftran_dense(&self.update, &mut b1, &mut ws, false);
+            debug_assert!(same_vec(&a1, a) && same_vec(&b1, b), "(V4)");
+        }
+        self.factors.ws = ws;
+        self.factors.spike_valid = true;
+        self.record(Kind::FtranUpdate, false, rhs_a, a.density());
+        let keep = keep_b(a);
+        if keep {
+            self.record(Kind::Ftran, false, rhs_b, b.density());
+        }
+        keep
     }
 
     /// Overwrites `rhs` (indexed by positions) with `y = B⁻ᵀ rhs` (indexed
@@ -534,6 +656,28 @@ impl<T: Real> Factors<T> {
         rhs.rebuild_pattern();
     }
 
+    /// Algorithm FF: `a` as Algorithm F with `for_update`, `b` as plain
+    /// Algorithm F, in one sweep over the factors (same bits, (V4)).
+    fn ftran_dense_pair<U: BasisUpdate<T>>(
+        &mut self,
+        upd: &U,
+        a: &mut SparseVec<T>,
+        b: &mut SparseVec<T>,
+        ws: &mut Workspace<T>,
+    ) {
+        let (ya, yb) = (a.values_mut(), b.values_mut());
+        // FF1.
+        self.apply_l_pair(ya, yb);
+        // FF2.
+        upd.apply_ftran(ya);
+        self.record_spike(ya, None);
+        upd.apply_ftran(yb);
+        // FF3–FF4.
+        self.solve_u_pair(ya, yb, &mut ws.work, &mut ws.work2);
+        a.rebuild_pattern();
+        b.rebuild_pattern();
+    }
+
     /// Algorithm B.
     fn btran_dense<U: BasisUpdate<T>>(
         &self,
@@ -563,6 +707,88 @@ impl<T: Real> Factors<T> {
                 y[i as usize] -= l * y_p;
             }
         }
+    }
+
+    /// Step FF1: step F1 on `ya` and on `yb`, one pass per `L` column.
+    pub(crate) fn apply_l_pair(&self, ya: &mut [T], yb: &mut [T]) {
+        for (e, &p) in self.l_pivot.iter().enumerate() {
+            let (a_p, b_p) = (ya[p as usize], yb[p as usize]);
+            let (za, zb) = (is_exact_zero(a_p), is_exact_zero(b_p));
+            if za && zb {
+                continue;
+            }
+            let r = self.l_start[e]..self.l_start[e + 1];
+            let (idx, val) = (&self.l_index[r.clone()], &self.l_value[r]);
+            if za {
+                for (&i, &l) in idx.iter().zip(val) {
+                    yb[i as usize] -= l * b_p;
+                }
+            } else if zb {
+                for (&i, &l) in idx.iter().zip(val) {
+                    ya[i as usize] -= l * a_p;
+                }
+            } else {
+                for (&i, &l) in idx.iter().zip(val) {
+                    ya[i as usize] -= l * a_p;
+                    yb[i as usize] -= l * b_p;
+                }
+            }
+        }
+    }
+
+    /// Step FF3–FF4: step F3 on `ya` (scratch `xa`) and on `yb` (scratch
+    /// `xb`), one pass per step record and per `U` column. The scratch
+    /// arrays are zero on entry and on exit.
+    pub(crate) fn solve_u_pair(&self, ya: &mut [T], yb: &mut [T], xa: &mut [T], xb: &mut [T]) {
+        for s in (0..self.step_row.len()).rev() {
+            let (p, q) = (self.step_row[s], self.step_col[s]);
+            if p == VACANT {
+                continue;
+            }
+            let (p, q) = (p as usize, q as usize);
+            let u_pq = self.diag[p];
+            // Step F3 for one vector up to the column: the value of x_q,
+            // and whether the column is applied (see "Zeros before the
+            // division").
+            let head = |y_p: T, x: &mut [T]| -> Option<T> {
+                if is_exact_zero(y_p) {
+                    debug_assert!(u_pq.is_finite() && !is_exact_zero(u_pq));
+                    x[q] = y_p * u_pq;
+                    return None;
+                }
+                let x_q = y_p / u_pq;
+                x[q] = x_q;
+                if is_exact_zero(x_q) { None } else { Some(x_q) }
+            };
+            let ra = head(ya[p], xa);
+            let rb = head(yb[p], xb);
+            match (ra, rb) {
+                (None, None) => {}
+                (Some(xa_q), None) => {
+                    let (idx, val) = self.u_cols.line(q);
+                    for (&i, &u) in idx.iter().zip(val) {
+                        ya[i as usize] -= u * xa_q;
+                    }
+                }
+                (None, Some(xb_q)) => {
+                    let (idx, val) = self.u_cols.line(q);
+                    for (&i, &u) in idx.iter().zip(val) {
+                        yb[i as usize] -= u * xb_q;
+                    }
+                }
+                (Some(xa_q), Some(xb_q)) => {
+                    let (idx, val) = self.u_cols.line(q);
+                    for (&i, &u) in idx.iter().zip(val) {
+                        ya[i as usize] -= u * xa_q;
+                        yb[i as usize] -= u * xb_q;
+                    }
+                }
+            }
+        }
+        ya.copy_from_slice(xa);
+        xa.fill(T::ZERO);
+        yb.copy_from_slice(xb);
+        xb.fill(T::ZERO);
     }
 
     /// Step F3: on entry `y` is indexed by rows, on exit by positions; `x`

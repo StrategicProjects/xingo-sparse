@@ -274,6 +274,15 @@ pub(crate) fn is_exact_zero<T: Real>(x: T) -> bool {
     x == T::ZERO
 }
 
+/// `x` and `y` have the same bits once rounded to `f64` (exact identity
+/// for `f64`): the check of the solves that promise the bits of another
+/// algorithm (invariant (V4) of Chapter 5.4). Not a numerical comparison.
+#[cfg(debug_assertions)]
+#[inline]
+pub(crate) fn same_bits<T: Real>(x: T, y: T) -> bool {
+    x.to_f64().to_bits() == y.to_f64().to_bits()
+}
+
 /// `x` is NaN (it is not equal to itself).
 #[inline]
 #[allow(clippy::eq_op)] // the NaN test is x ≠ x

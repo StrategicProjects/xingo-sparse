@@ -774,6 +774,91 @@ proptest! {
         }
     }
 
+    /// Task SX15, invariant (V4): `ftran_for_update_pair` gives the bits of
+    /// `ftran_for_update` followed (when kept) by `ftran` — both results,
+    /// signed zeros included — and leaves the statistics, the moving
+    /// averages and (through the next update) the spike as the sequential
+    /// calls do, on fresh and updated factors, dense and sparse
+    /// right-hand sides, kept and discarded second vectors.
+    #[test]
+    fn fused_ftran_pair_keeps_every_bit(m in 2_usize..30, kind in 0_usize..4, k in 0_usize..12, seed in any::<u64>()) {
+        let mut rng = Rng::new(seed);
+        let (a, mut basis) = gen_basis(&mut rng, m, shape_of(kind), m);
+        let opts = LuOptions { refactor_interval: 1000, fill_factor: 1e6, ..LuOptions::default() };
+        let mut f = LuF64::new(opts);
+        fz(&mut f, &basis, &a).unwrap();
+        let mut g = f.clone();
+        let bits = |v: &SparseVec<f64>| {
+            (v.pattern().map(<[u32]>::to_vec), v.values().iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+        };
+        for step in 0..=k {
+            let gen_rhs = |rng: &mut Rng| -> SparseVec<f64> {
+                if rng.chance(1, 2) {
+                    let vals: Vec<f64> = (0..m)
+                        .map(|_| match rng.below(4) {
+                            0 => 0.0,
+                            1 => -0.0,
+                            _ => rng.nonzero(5),
+                        })
+                        .collect();
+                    SparseVec::from_dense(&vals)
+                } else {
+                    // Sparse mode: few entries, for the hypersparse path.
+                    let mut v = SparseVec::new(m);
+                    v.set(u32::try_from(rng.below(m)).unwrap(), rng.nonzero(5));
+                    v
+                }
+            };
+            let (rhs_a, rhs_b) = (gen_rhs(&mut rng), gen_rhs(&mut rng));
+            let keep = rng.chance(3, 4);
+            let (mut a1, mut b1) = (rhs_a.clone(), rhs_b.clone());
+            let kept = f.ftran_for_update_pair(&mut a1, &mut b1, |_| keep);
+            prop_assert_eq!(kept, keep);
+            let (mut a2, mut b2) = (rhs_a, rhs_b);
+            g.ftran_for_update(&mut a2);
+            if keep {
+                g.ftran(&mut b2);
+                prop_assert_eq!(bits(&b1), bits(&b2), "b, step {}", step);
+            }
+            prop_assert_eq!(bits(&a1), bits(&a2), "a, step {}", step);
+            prop_assert_eq!(f.stats(), g.stats());
+            prop_assert_eq!(
+                f.expected_densities().map(f64::to_bits),
+                g.expected_densities().map(f64::to_bits)
+            );
+            // The same exchange on both, from the α of the pair.
+            let cand = if rng.chance(3, 4) {
+                ColumnRef::Structural(Col::from_usize(a.n_cols() - m + rng.below(m)))
+            } else {
+                ColumnRef::Logical(Row::from_usize(rng.below(m)), Sign::Plus)
+            };
+            if basis.iter().any(|c| match (c, &cand) {
+                (ColumnRef::Logical(i, _), ColumnRef::Logical(j, _)) => i == j,
+                _ => *c == cand,
+            }) {
+                continue;
+            }
+            let mut dense_col = vec![0.0; m];
+            cand.for_each_entry(&a, |i, v| dense_col[i as usize] = v);
+            let col = SparseVec::from_dense(&dense_col);
+            let (mut c1, mut c2) = (col.clone(), col);
+            let mut tau = SparseVec::new(m);
+            f.ftran_for_update_pair(&mut c1, &mut tau, |_| false);
+            g.ftran_for_update(&mut c2);
+            prop_assert_eq!(bits(&c1), bits(&c2));
+            let alpha = c1.values().to_vec();
+            let amax = inf_norm(&alpha);
+            let ok: Vec<usize> = (0..m)
+                .filter(|&i| le(0.5 * amax, alpha[i].abs(), 0.0))
+                .collect();
+            let r = ok[rng.below(ok.len())];
+            let (o1, o2) = (f.update(r, alpha[r]), g.update(r, alpha[r]));
+            prop_assert_eq!(o1.clone().unwrap(), UpdateOutcome::Updated);
+            prop_assert_eq!(o1.unwrap(), o2.unwrap());
+            basis[r] = cand;
+        }
+    }
+
     /// P1.2: an exchange that makes the basis singular is detected, and the
     /// factor still represents the old basis.
     #[test]
