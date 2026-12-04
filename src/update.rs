@@ -160,7 +160,7 @@ use std::collections::BinaryHeap;
 use std::fmt::Debug;
 
 use crate::error::LuError;
-use crate::factor::{Factors, LuOptions, VACANT, count_f64, idx32};
+use crate::factor::{Factors, LuOptions, UStep, VACANT, count_f64, idx32};
 use crate::real::{Real, is_exact_zero, is_zero, lt};
 use crate::solve::Workspace;
 use crate::{Row, SparseError};
@@ -549,7 +549,7 @@ impl<T: Real> ForrestTomlin<T> {
         }
         f.u_cols.clear(r);
         let old_row: Vec<u32> = f.u_rows.line(p).0.to_vec();
-        for j in old_row {
+        for &j in &old_row {
             f.u_cols.remove(j as usize, p32);
         }
         f.u_rows.clear(p);
@@ -574,6 +574,25 @@ impl<T: Real> ForrestTomlin<T> {
         f.step_col.push(r32);
         f.row_step[p] = last;
         f.col_step[r] = last;
+        // Step R2 (Chapter 5.4): the step records of U.
+        f.u_steps[tau].p = VACANT;
+        f.u_steps[tau].q = VACANT;
+        let (start, end) = f.u_cols.extent(r);
+        f.u_steps.push(UStep {
+            p: p32,
+            q: r32,
+            diag: d,
+            start,
+            end,
+        });
+        if f.u_cols.compactions() == f.u_steps_compactions {
+            for &j in &old_row {
+                f.refresh_u_step(j as usize);
+            }
+        } else {
+            f.build_u_steps();
+        }
+        debug_assert!(f.check_u_steps().is_ok(), "{:?}", f.check_u_steps());
         // Store the row eta.
         if !eta.is_empty() {
             let e = idx32(self.eta_target.len());

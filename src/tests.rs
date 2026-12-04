@@ -654,6 +654,73 @@ proptest! {
 // P1.2 — Forrest–Tomlin updates.
 // ---------------------------------------------------------------------------
 
+/// Task SX15, invariant (R3): over a long run of updates — through
+/// relocations and compactions of the column file — the step records stay
+/// equal to the reference arrays, and step F3 over them gives the bits of
+/// step F3 over the separate arrays (`solve_u_reference`). Returns the
+/// number of compactions of the column file.
+fn records_run(m: usize, kind: usize, seed: u64) -> u64 {
+    let mut rng = Rng::new(seed);
+    let (a, mut basis) = gen_basis(&mut rng, m, shape_of(kind), m);
+    let opts = LuOptions {
+        refactor_interval: 100_000,
+        fill_factor: 1e9,
+        ..LuOptions::default()
+    };
+    let mut f = LuF64::new(opts);
+    fz(&mut f, &basis, &a).unwrap();
+    let mut compactions = 0;
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for _ in 0..(40 * m) {
+        let cand = if rng.chance(3, 4) {
+            ColumnRef::Structural(Col::from_usize(a.n_cols() - m + rng.below(m)))
+        } else {
+            ColumnRef::Logical(Row::from_usize(rng.below(m)), Sign::Plus)
+        };
+        if basis.iter().any(|c| match (c, &cand) {
+            (ColumnRef::Logical(i, _), ColumnRef::Logical(j, _)) => i == j,
+            _ => *c == cand,
+        }) {
+            continue;
+        }
+        let (r, out) = exchange(&mut f, &mut rng, &a, cand);
+        if !matches!(out, Ok(UpdateOutcome::Updated)) {
+            compactions += f.factors.u_cols.compactions();
+            fz(&mut f, &basis, &a).unwrap();
+            continue;
+        }
+        basis[r] = cand;
+        assert!(
+            f.factors.check_u_steps().is_ok(),
+            "{:?}",
+            f.factors.check_u_steps()
+        );
+        let rhs: Vec<f64> = (0..m)
+            .map(|_| match rng.below(4) {
+                0 => 0.0,
+                1 => -0.0,
+                _ => rng.nonzero(5),
+            })
+            .collect();
+        let fs = &f.factors;
+        let (mut y, mut x) = (rhs.clone(), vec![0.0; m]);
+        fs.solve_u(&mut y, &mut x);
+        let (mut y_ref, mut x_ref) = (rhs, vec![0.0; m]);
+        fs.solve_u_reference(&mut y_ref, &mut x_ref);
+        assert_eq!(bits(&y), bits(&y_ref));
+    }
+    compactions + f.factors.u_cols.compactions()
+}
+
+/// Task SX15: the runs of [`records_run`] do reach compactions of the
+/// column file (the branch of step R2 that refreshes every record).
+#[test]
+fn step_records_runs_reach_compactions() {
+    // Slack-heavy bases of order 30 compact (26 times over these seeds).
+    let total: u64 = (0..8).map(|seed| records_run(30, 3, seed)).sum();
+    assert!(total > 0, "no compaction in the runs");
+}
+
 /// Performs one valid exchange: enters candidate column `q` of `a` at a
 /// position `r` with `|α_r| ≥ ½ ‖α‖∞`; returns `(r, outcome)`.
 fn exchange(
@@ -772,6 +839,12 @@ proptest! {
             prop_assert_eq!(out.unwrap(), UpdateOutcome::Updated);
             basis[r] = cand;
         }
+    }
+
+    /// Task SX15, invariant (R3): see [`records_run`].
+    #[test]
+    fn step_records_survive_updates_and_compactions(m in 8_usize..40, kind in 0_usize..4, seed in any::<u64>()) {
+        records_run(m, kind, seed);
     }
 
     /// Task SX15, invariant (V4): `ftran_for_update_pair` gives the bits of

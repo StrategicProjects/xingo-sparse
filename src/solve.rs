@@ -93,6 +93,42 @@
 //! permutations implicit in the indexing) to `b`; B1–B3 apply the
 //! transposes in the opposite order.
 //!
+//! ## The step records of `U` (task SX15)
+//! Step F3 (and FF3) reads, per step `s`, `p_s` and `q_s` from two arrays
+//! indexed by step, then `u_{p_s q_s}` from the diagonal indexed by *row*
+//! and the extent of column `q_s` from the column file indexed by
+//! *position* — two gathers at scattered addresses per step, the second
+//! only when `x_{q_s} ≠ 0`. The factor keeps instead one record per step,
+//! `(p_s, q_s, u_{p_s q_s}, start, end)`, with `start..end` the slots of
+//! column `q_s` in the column file, so that F3 reads one array in step
+//! order and touches `y` and `x` only. (`B1` still reads the row file:
+//! it is 2–3 % of the samples, task SX11, and keeping row extents in the
+//! records would double the bookkeeping below.)
+//!
+//! The records are a cache of `step_row`, `step_col`, `diag` and the
+//! column file, which stay the reference for every other algorithm.
+//! *Maintenance.*
+//! R1. [Factorization.] Built from those arrays at the end of Algorithm L
+//!     (and R).
+//! R2. [Update U5.] The Forrest–Tomlin update vacates the record of step
+//!     `τ` (its `p` becomes `VACANT`), removes row `p` from the columns of
+//!     the old row (their `end` decreases: refresh those records, found by
+//!     `col_step`), and appends the record of the moved step, with the new
+//!     diagonal and the extent of the new column `r`, after the column is
+//!     written. Growing column `r` may move it (only `r`'s record, written
+//!     last) or compact the whole file (Algorithm K: every `start` moves);
+//!     the file counts its compactions, and after one every record is
+//!     refreshed — `O(m)` once per compaction, against the `O(nnz)` of the
+//!     compaction itself.
+//! (R3) Invariant: for every step `s`, the record equals
+//!      `(step_row[s], step_col[s], diag[p_s], extent of column q_s)` (for
+//!      a vacant step only `p = VACANT` is required); checked by
+//!      `check_invariants` and by a `debug_assert!` after every update.
+//!
+//! *Same bits.* With (R3), F3 over the records loads the same `p_s`,
+//! `q_s`, `u_{p_s q_s}` and the same column slots, in the same order, as
+//! F3 over the separate arrays: the arithmetic is unchanged.
+//!
 //! ## Algorithm FF (two dense FTRANs in one sweep; task SX15)
 //! The dual simplex method solves, in the same iteration and with the same
 //! factors, `α_q = B⁻¹ a_q` (for the update) and `τ = B⁻¹ ρ_r` (for the
@@ -740,13 +776,14 @@ impl<T: Real> Factors<T> {
     /// `xb`), one pass per step record and per `U` column. The scratch
     /// arrays are zero on entry and on exit.
     pub(crate) fn solve_u_pair(&self, ya: &mut [T], yb: &mut [T], xa: &mut [T], xb: &mut [T]) {
-        for s in (0..self.step_row.len()).rev() {
-            let (p, q) = (self.step_row[s], self.step_col[s]);
-            if p == VACANT {
+        let (u_idx, u_val) = self.u_cols.slots();
+        for rec in self.u_steps.iter().rev() {
+            if rec.p == VACANT {
                 continue;
             }
-            let (p, q) = (p as usize, q as usize);
-            let u_pq = self.diag[p];
+            let (p, q) = (rec.p as usize, rec.q as usize);
+            let u_pq = rec.diag;
+            let col = rec.start..rec.end;
             // Step F3 for one vector up to the column: the value of x_q,
             // and whether the column is applied (see "Zeros before the
             // division").
@@ -765,19 +802,19 @@ impl<T: Real> Factors<T> {
             match (ra, rb) {
                 (None, None) => {}
                 (Some(xa_q), None) => {
-                    let (idx, val) = self.u_cols.line(q);
+                    let (idx, val) = (&u_idx[col.clone()], &u_val[col.clone()]);
                     for (&i, &u) in idx.iter().zip(val) {
                         ya[i as usize] -= u * xa_q;
                     }
                 }
                 (None, Some(xb_q)) => {
-                    let (idx, val) = self.u_cols.line(q);
+                    let (idx, val) = (&u_idx[col.clone()], &u_val[col.clone()]);
                     for (&i, &u) in idx.iter().zip(val) {
                         yb[i as usize] -= u * xb_q;
                     }
                 }
                 (Some(xa_q), Some(xb_q)) => {
-                    let (idx, val) = self.u_cols.line(q);
+                    let (idx, val) = (&u_idx[col.clone()], &u_val[col.clone()]);
                     for (&i, &u) in idx.iter().zip(val) {
                         ya[i as usize] -= u * xa_q;
                         yb[i as usize] -= u * xb_q;
@@ -794,15 +831,16 @@ impl<T: Real> Factors<T> {
     /// Step F3: on entry `y` is indexed by rows, on exit by positions; `x`
     /// is a zero scratch array of length `m`, zero again on exit.
     pub(crate) fn solve_u(&self, y: &mut [T], x: &mut [T]) {
-        for s in (0..self.step_row.len()).rev() {
-            let (p, q) = (self.step_row[s], self.step_col[s]);
-            if p == VACANT {
+        // The step records (R3) carry p, q, u_pq and the column's slots.
+        let (u_idx, u_val) = self.u_cols.slots();
+        for rec in self.u_steps.iter().rev() {
+            if rec.p == VACANT {
                 continue;
             }
-            let (p, q) = (p as usize, q as usize);
+            let (p, q) = (rec.p as usize, rec.q as usize);
             // Test before dividing (see "Zeros before the division"): a
             // zero y_p gives the signed zero y_p / u_pq = y_p · u_pq.
-            let (y_p, u_pq) = (y[p], self.diag[p]);
+            let (y_p, u_pq) = (y[p], rec.diag);
             if is_exact_zero(y_p) {
                 debug_assert!(u_pq.is_finite() && !is_exact_zero(u_pq));
                 x[q] = y_p * u_pq;
@@ -813,8 +851,8 @@ impl<T: Real> Factors<T> {
             if is_exact_zero(x_q) {
                 continue;
             }
-            let (idx, val) = self.u_cols.line(q);
-            for (&i, &u) in idx.iter().zip(val) {
+            let r = rec.start..rec.end;
+            for (&i, &u) in u_idx[r.clone()].iter().zip(&u_val[r]) {
                 y[i as usize] -= u * x_q;
             }
         }

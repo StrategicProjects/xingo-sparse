@@ -716,6 +716,19 @@ pub struct LuStats {
     pub symbolic_fallbacks: usize,
 }
 
+/// The record of step `s` of `U` read by step F3 (Chapter 5.4, "The step
+/// records of `U`"): pivot row and position, diagonal `u_{p q}`, and the
+/// slots `start..end` of column `q` in the column file. A vacant step has
+/// `p == VACANT`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UStep<T: Real> {
+    pub p: u32,
+    pub q: u32,
+    pub diag: T,
+    pub start: usize,
+    pub end: usize,
+}
+
 /// The stored factors `P, L, U, Q` of a basis (row and column files,
 /// MA28/Suhl style), the recorded spike, the work arrays of the solves
 /// and the statistics. Opaque: the basis-update policies reach it through
@@ -755,6 +768,12 @@ pub struct Factors<T: Real> {
     pub(crate) u_rows: LineStore<T>,
     /// Off-diagonal `U` by columns: line `j` holds `(i, u_ij)`.
     pub(crate) u_cols: LineStore<T>,
+    /// One record per step (same length as `step_row`), a cache of
+    /// `step_row`, `step_col`, `diag` and the extents of `u_cols`
+    /// (invariant (R3) of Chapter 5.4).
+    pub(crate) u_steps: Vec<UStep<T>>,
+    /// `u_cols.compactions()` when the records were last refreshed.
+    pub(crate) u_steps_compactions: u64,
     /// Spike `R L⁻¹ a_q` recorded by `ftran_for_update` (indexed by rows,
     /// dense, zero outside `spike_idx`).
     pub(crate) spike: Vec<T>,
@@ -789,6 +808,8 @@ impl<T: Real> Default for Factors<T> {
             diag: Vec::new(),
             u_rows: LineStore::default(),
             u_cols: LineStore::default(),
+            u_steps: Vec::new(),
+            u_steps_compactions: 0,
             spike: Vec::new(),
             spike_idx: Vec::new(),
             spike_valid: false,
@@ -1160,6 +1181,8 @@ impl<T: Real, U: BasisUpdate<T>> Lu<T, U> {
             max_u = max_u.max(d.abs());
         }
 
+        // R1.
+        f.build_u_steps();
         f.prepare_hypersparse();
 
         stats.nnz_l = f.l_value.len();
@@ -1462,6 +1485,70 @@ impl<T: Real> Factors<T> {
         }
     }
 
+    /// The record (R3) of step `s` from the reference arrays.
+    fn u_step_of(&self, s: usize) -> UStep<T> {
+        let (p, q) = (self.step_row[s], self.step_col[s]);
+        if p == VACANT {
+            return UStep {
+                p,
+                q,
+                diag: T::ZERO,
+                start: 0,
+                end: 0,
+            };
+        }
+        let (start, end) = self.u_cols.extent(q as usize);
+        UStep {
+            p,
+            q,
+            diag: self.diag[p as usize],
+            start,
+            end,
+        }
+    }
+
+    /// Step R1 (and the refresh after a compaction in R2): every record
+    /// from the reference arrays.
+    pub(crate) fn build_u_steps(&mut self) {
+        let steps: Vec<UStep<T>> = (0..self.step_row.len())
+            .map(|s| self.u_step_of(s))
+            .collect();
+        self.u_steps = steps;
+        self.u_steps_compactions = self.u_cols.compactions();
+    }
+
+    /// Step R2, one record: refresh the extent of column `q`'s record.
+    pub(crate) fn refresh_u_step(&mut self, q: usize) {
+        let s = self.col_step[q];
+        let (start, end) = self.u_cols.extent(q);
+        let rec = &mut self.u_steps[s];
+        debug_assert_eq!(rec.q as usize, q);
+        rec.start = start;
+        rec.end = end;
+    }
+
+    /// Invariant (R3).
+    pub(crate) fn check_u_steps(&self) -> Result<(), SparseError> {
+        if self.u_steps.len() != self.step_row.len() {
+            return Err(SparseError::Malformed("(R3): one record per step".into()));
+        }
+        for (s, rec) in self.u_steps.iter().enumerate() {
+            let want = self.u_step_of(s);
+            let same = rec.p == want.p
+                && (want.p == VACANT
+                    || (rec.q == want.q
+                        && approx_eq(rec.diag, want.diag, T::ZERO)
+                        && rec.start == want.start
+                        && rec.end == want.end));
+            if !same {
+                return Err(SparseError::Malformed(format!(
+                    "(R3): record of step {s} is stale"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks invariants (F1)–(F3) of a valid factor (and of its updates).
     pub(crate) fn check_invariants(&self) -> Result<(), SparseError> {
         let bad = |msg: String| Err(SparseError::Malformed(msg));
@@ -1518,7 +1605,7 @@ impl<T: Real> Factors<T> {
         if n_row != self.u_cols.live() {
             return bad("U row and column copies differ in size".into());
         }
-        Ok(())
+        self.check_u_steps()
     }
 }
 

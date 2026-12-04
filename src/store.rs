@@ -139,6 +139,9 @@ pub(crate) struct LineStore<T: Real> {
     has_val: bool,
     live: usize,
     garbage: usize,
+    /// Number of runs of Algorithm K (every `start` moves): lets a cache
+    /// of extents (the step records of `U`, Chapter 5.4) notice them.
+    compactions: u64,
 }
 
 impl<T: Real> Default for LineStore<T> {
@@ -154,6 +157,7 @@ impl<T: Real> Default for LineStore<T> {
             has_val: false,
             live: 0,
             garbage: 0,
+            compactions: 0,
         }
     }
 }
@@ -178,6 +182,7 @@ impl<T: Real> LineStore<T> {
             has_val: true,
             live: 0,
             garbage: 0,
+            compactions: 0,
         }
     }
 
@@ -298,6 +303,26 @@ impl<T: Real> LineStore<T> {
     #[inline]
     pub(crate) fn len(&self, l: usize) -> usize {
         self.len[l]
+    }
+
+    /// Slots `start..end` of line `l` in [`LineStore::slots`].
+    #[inline]
+    pub(crate) fn extent(&self, l: usize) -> (usize, usize) {
+        (self.start[l], self.start[l] + self.len[l])
+    }
+
+    /// All index and value slots: line `l` is the range
+    /// [`LineStore::extent`]`(l)` of both.
+    #[inline]
+    pub(crate) fn slots(&self) -> (&[u32], &[T]) {
+        debug_assert!(self.has_val);
+        (&self.idx, &self.val)
+    }
+
+    /// Runs of Algorithm K so far.
+    #[inline]
+    pub(crate) fn compactions(&self) -> u64 {
+        self.compactions
     }
 
     /// Indices and values of line `l` (of a store with values).
@@ -448,6 +473,7 @@ impl<T: Real> LineStore<T> {
         self.val = val;
         self.link = link;
         self.garbage = 0;
+        self.compactions += 1;
     }
 
     /// Checks (S1)–(S2); used by the tests.
