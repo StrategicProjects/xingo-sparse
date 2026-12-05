@@ -199,7 +199,7 @@
 //! W1. Let `q` be the position of `e` and `f = ord_ℓ[len_ℓ − 1]`.
 //! W2. Set `ord_ℓ[q] ← f`, `pos(f) ← q`, `len_ℓ ← len_ℓ − 1`.
 //!
-//! That is exactly the move of [`LineStore`]'s removal (the last entry of
+//! That is exactly the move of `LineStore`'s removal (the last entry of
 //! the line takes the place of the removed one), without its search: the
 //! position is read from `cpos`/`rpos`, which W2 keeps exact. The steps of
 //! the triangular phase are then:
@@ -222,7 +222,7 @@
 //! row `p`, then the entries of row `p` from their columns (in the order of
 //! row `p`), and cleared row `p`; a dead column removed its entries from
 //! their rows in its order. Every removal was a swap with the last entry
-//! of the line ([`LineStore`], Algorithm T, step T1; the hints decide only
+//! of the line (`LineStore`, Algorithm T, step T1; the hints decide only
 //! *how* the position is found, never which one it is). So, by induction
 //! over the steps: the windows hold the same entries as the lines of the
 //! files, *in the same order*; the counts are the same; the count lists

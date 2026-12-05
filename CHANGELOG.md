@@ -5,6 +5,45 @@ All notable changes to `xingo-sparse` are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/); before 1.0, a minor
 version may change the public API.
 
+## [0.6.3] — 2026-12-05
+
+Faster LU factorization and solves in the simplex pattern of use. Every
+result of 0.6.2 is unchanged bit for bit, including the sign of zeros; no
+public item is removed or changed, so this is a patch release: code that
+builds with 0.6.2 builds with 0.6.3. No new `unsafe`.
+
+### Performance
+
+* `SparseVec::scatter` no longer has a data-dependent branch (same
+  pattern, same order).
+* `solve_u` and `solve_ut` (Chapter 5.4) test the numerator before the
+  division and write `y_p · u_pq` for a zero numerator, which keeps the
+  sign of zeros.
+* The work arrays of Algorithm L are kept between factorizations of the
+  same `Lu`, with no allocation per pivot.
+* The triangular phase of the factorization runs over windows of a static
+  copy of the basis matrix; the dynamic row and column files are built
+  for the nucleus only.
+* `U` is read in step F3 through contiguous step records (pivot row and
+  position, diagonal, extent of the column) instead of four parallel
+  arrays.
+* A hidden entry point for the Xingó dual simplex,
+  `Lu::ftran_for_update_pair` (`#[doc(hidden)]`, not part of the
+  documented API and free to change), solves the entering column and a
+  second right-hand side in one pass over the factors (Algorithm FF),
+  with the results of two separate `ftran` calls bit for bit.
+
+  Measured through the Xingó dual simplex (Apple M2 Pro, one run at a
+  time, CPU time, median of 3, same iterations and same bits). The first
+  four items together with pieces of the simplex itself: triptim1
+  128.01 s → 120.96 s (0.945×); relaxation of satellites2-60-fs 4.95 s →
+  4.25 s (0.859×); 20 000 iterations of neos-2075418-temuka 113.92 s →
+  103.39 s (0.908×); total of the 93 Netlib LPs 19.19 s → 19.09 s. The
+  last two items, on top of those: triptim1 118.07 s → 106.56 s (0.903×);
+  satellites2-60-fs 4.18 s → 3.94 s (0.943×); temuka 98.19 s → 97.29 s;
+  Netlib 18.45 s → 17.38 s (0.942×). Results identical to the previous
+  code on x86_64 as well; time not measured there.
+
 ## [0.6.2] — 2026-12-01
 
 A faster `SparseVec::rebuild_pattern`. Every result of 0.6.1 is unchanged
@@ -602,6 +641,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.6.3]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.3
 [0.6.2]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.2
 [0.6.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.1
 [0.6.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.0
