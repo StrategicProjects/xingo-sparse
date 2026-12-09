@@ -128,15 +128,16 @@
 //!
 //! M1. For `k = 1, 2, …, m`:
 //! M2. [Columns of count `k`.] For each active column `j` with `c_j = k`:
-//!     compute `γ_j = max_i |s_ij|`; if `γ_j ≤ τ_j`, mark `j` dead and go
+//!     get `γ_j = max_i |s_ij|` (Algorithm G: from its cache, computed
+//!     again only after the column changed); if `γ_j ≤ τ_j`, mark `j` dead and go
 //!     on. Otherwise evaluate every acceptable entry with merit
 //!     `(r_i − 1)(k − 1)`. Every unexamined candidate now lies in a row with
 //!     `r_i ≥ k` (rows of smaller count were examined whole) and a column
 //!     with `c_j ≥ k`, so its merit is at least `(k − 1)²`: stop if `best`
 //!     reaches that bound, or if `e ≥ search_limit` and `best` exists.
 //! M3. [Rows of count `k`.] The same for each active row `i` with `r_i = k`,
-//!     scanning its columns `j` (merit `(k − 1)(c_j − 1)`); the bound for
-//!     unexamined candidates is now `k (k − 1)`.
+//!     scanning its columns `j` (merit `(k − 1)(c_j − 1)`, `γ_j` again by
+//!     Algorithm G); the bound for unexamined candidates is now `k (k − 1)`.
 //! M4. Return `best` (possibly none) and the dead columns.
 //!
 //! The search limit (default 4, [`LuOptions::search_limit`]) is Zlatev's
@@ -245,11 +246,79 @@
 //! no search, no relinking, no growth of a file — and building the files
 //! costs `O(nnz)` of the bump only.
 //!
+//! ### The column maxima (task LU2)
+//! On bases whose bump has long columns, step M3 used to cost more than
+//! the elimination itself. Measured on k1mushroom (`m = 16 466`, a bump of
+//! 4 292 Markowitz pivots without fill; D-0232): step M3 computed `γ_j` by
+//! a pass over column `j` for *every entry of every row* it examined, and
+//! the same dense columns sit in many rows: 1.9·10⁹ reads per
+//! factorization, ~40 % of its 1.15 s. The maximum of a column changes
+//! only when the column does, so it is kept.
+//!
+//! Algorithm G (the column maximum `γ_j`, cached). The workspace holds,
+//! for every column of the files, a value `g_j` and a flag `ok_j`; step
+//! L4′ clears every flag.
+//! G1. [Get.] If `ok_j`, return `g_j`. Otherwise set `g_j ← max_i |s_ij|`
+//!     by a pass over column `j` (a fold of `max` from zero, as before),
+//!     set `ok_j`, return `g_j`.
+//! G2. [Update.] When step L6 updates column `j` (a change of a value or a
+//!     fill-in), clear `ok_j`.
+//! G3. [Removal.] When an entry `|a|` leaves column `j` (the `U` row of a
+//!     pivot, a cancellation): if `ok_j` and not `|a| < g_j`, clear `ok_j`.
+//!     A pivot column and a dead column leave the files whole and clear
+//!     their flag.
+//!
+//! *Why exact.* G1 is the pass of before, so a value it stores is the
+//! value the pass would give. A cached `g_j` is returned only while column
+//! `j` holds the same values it held when G1 computed it, minus entries
+//! removed with `|a| < g_j` (G3), and those were not where the maximum is
+//! attained: the remaining entries still attain `g_j`, and the fold of
+//! `max` over them is `g_j`, bit for bit (`max` rounds nothing and does
+//! not depend on the order; every value is `≥ 0`, so no signed zero
+//! arises; NaN is excluded, `lt` asserts it). Algorithm M therefore takes
+//! the same decisions, and the factors are those of before, bit for bit.
+//!
+//! *Why G2 does not track the maximum.* An update can lower the entry
+//! where the maximum is attained, and then only a pass tells the new
+//! maximum. On k1mushroom that happens at almost every update (270 thousand
+//! of the 278 thousand updated columns of a factorization, with the scaled
+//! values of that basis), so keeping `g_j` exact through the updates
+//! (with a count of the entries attaining it, or folding the maximum into
+//! the pass of step L6 that finds the rows of the `L` column) saved no
+//! pass and cost 10 to 25 % more in step L6 on k1mushroom and cod105
+//! (measured, task LU2): the comparison per updated entry, or a serial
+//! chain of `max` in a loop that is otherwise a stream of loads. The
+//! lazy pass of G1, a branch-free fold, costs ~0.26 ns per entry.
+//!
+//! *What it does not fix.* Step L6 still passes over the whole of column
+//! `j` to find the rows of the `L` column: on k1mushroom 5.2·10⁸ reads
+//! (~55 % of the factorization after task LU2), for ~67 multipliers per
+//! pivot. Finding them through the row file instead (each row of the `L`
+//! column against a map of the `U` row, the hint of the twin giving the
+//! position in the column) reads `Σ_{i∈L} r_i` entries instead of
+//! `Σ_{j∈U} c_j`; on k1mushroom the two sums are 5.4·10⁸ and 5.2·10⁸ — the
+//! rows of the `L` column are as long as the columns of the `U` row (the
+//! bump has a dense core) — and on cod105 3.4·10⁷ and 3.3·10⁷, so the row
+//! file saves nothing on the bases that motivated it (measured, task LU2,
+//! and not kept). A cheaper way to find the positions needs a structure
+//! that addresses an entry `(i, j)` directly — a dense block, or a hash of
+//! the entries — which changes the layout of the elimination, not only
+//! how it is read.
+//!
+//! Cost. G1 costs a pass over column `j` once per change of the column at
+//! most (the first query after it); G2 and G3 cost `O(1)`. Algorithm M
+//! then costs `O(r_i)` per row it examines plus those passes, instead of
+//! `O(Σ_j c_j)` over the columns of every row it examines.
+//!
+//! Invariant (checked by `debug_assert!` in debug builds):
+//! (G) Whenever `ok_j`, `g_j` equals the pass `max_i |s_ij|` bit for bit.
+//!
 //! ### Work arrays kept between factorizations (task SX13)
 //! A simplex method factorizes its basis every hundred iterations or so,
 //! always of the same order `m`. The work arrays of Algorithm L — the two
 //! files of `S`, the count lists, the maps `wmap` and `lmap`, the flags
-//! `tiny`, the per-column tolerances, and the `L` column and `U` row of
+//! `tiny`, the per-column tolerances, the column maxima of Algorithm G,
+//! and the `L` column and `U` row of
 //! step L6 (before, two fresh vectors at *every pivot*) — live in a
 //! private workspace of the [`Lu`] object and are reset, not reallocated,
 //! at the next factorization: after the first one of a given size, a
@@ -452,7 +521,8 @@
 //! The triangular phase costs `O(nnz(B))` plus one division per `L` entry,
 //! with `O(1)` per removal (Algorithm W).
 //! A Markowitz pivot costs `O(Σ_j c_j)` over the columns of its `U` row,
-//! plus the bounded search. (Before task P3.37 every deletion also searched
+//! plus the bounded search, whose column maxima come from a cache
+//! (Algorithm G; before task LU2 each cost a pass over the column). (Before task P3.37 every deletion also searched
 //! its line, `O(Σ_i r_i²)` per factorization: on `hypothyroid-k1` half the
 //! time of a factorization.)
 //!
@@ -469,6 +539,8 @@
 
 use crate::basis::ColumnSource;
 use crate::error::LuError;
+#[cfg(debug_assertions)]
+use crate::real::same_bits;
 use crate::real::{Real, approx_eq, eps_ratio, is_exact_zero, is_zero, le_exact, lt};
 use crate::solve::{Kind, NO_ETA, SolveStats, Workspace};
 use crate::store::{CountLists, LineStore, NIL, check_links, remove_linked};
@@ -1690,6 +1762,38 @@ pub(crate) fn triangular_snapshots<T: Real, C: ColumnSource<T>>(
     (snap(&new), snap(&old))
 }
 
+/// How Algorithm M finds `γ_j` in the tests of task LU2: with
+/// Algorithm G (`Auto`, what production always runs) or with the pass of
+/// before (`Reference`); the two must give the same factors.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scan {
+    /// Algorithm G.
+    Auto,
+    /// A pass over the column for every `γ_j`.
+    Reference,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN: core::cell::Cell<Scan> = const { core::cell::Cell::new(Scan::Auto) };
+}
+
+/// The scan mode of this thread.
+#[cfg(test)]
+fn scan_mode() -> Scan {
+    SCAN.with(core::cell::Cell::get)
+}
+
+/// Runs `f` with the scan mode `mode` on this thread (tests of task LU2).
+#[cfg(test)]
+pub(crate) fn with_scan<R>(mode: Scan, f: impl FnOnce() -> R) -> R {
+    let old = SCAN.with(|c| c.replace(mode));
+    let r = f();
+    SCAN.with(|c| c.set(old));
+    r
+}
+
 /// The work arrays of Algorithm L that outlive a factorization (section
 /// "Work arrays kept between factorizations"): every one is reset by
 /// [`Kernel::load`] to the state of a fresh allocation.
@@ -1711,6 +1815,8 @@ struct LuWork<T: Real> {
     cancelled: Vec<(usize, u32)>,
     lcol: Vec<(u32, T)>,
     urow: Vec<(u32, T)>,
+    gmax: Vec<T>,
+    gmax_ok: Vec<bool>,
 }
 
 impl<T: Real> Default for LuWork<T> {
@@ -1731,6 +1837,8 @@ impl<T: Real> Default for LuWork<T> {
             cancelled: Vec::new(),
             lcol: Vec::new(),
             urow: Vec::new(),
+            gmax: Vec::new(),
+            gmax_ok: Vec::new(),
         }
     }
 }
@@ -1952,6 +2060,10 @@ struct Kernel<T: Real> {
     cancelled: Vec<(usize, u32)>,
     lcol: Vec<(u32, T)>,
     urow: Vec<(u32, T)>,
+    /// Algorithm G: the cached column maxima `g_j` and their flags `ok_j`
+    /// (sized and cleared by step L4′).
+    gmax: Vec<T>,
+    gmax_ok: Vec<bool>,
     /// `B` and the windows of `S` in the triangular phase (steps L1–L4).
     win: Windows<T>,
     /// Capacities of the lines of the files (step L4′).
@@ -2034,6 +2146,8 @@ impl<T: Real> Kernel<T> {
             mut cancelled,
             mut lcol,
             mut urow,
+            gmax,
+            gmax_ok,
         } = work;
         win.load(basis);
         // τ_j and ε_j from β_j (TolScale::Column only).
@@ -2094,6 +2208,8 @@ impl<T: Real> Kernel<T> {
             cancelled,
             lcol,
             urow,
+            gmax,
+            gmax_ok,
             win,
             caps,
             max_basis,
@@ -2136,6 +2252,11 @@ impl<T: Real> Kernel<T> {
             }
         }
         debug_assert_eq!(check_links(&self.cols, &self.rows, true), Ok(()));
+        // Algorithm G: no maximum is known yet.
+        self.gmax.clear();
+        self.gmax.resize(self.m, T::ZERO);
+        self.gmax_ok.clear();
+        self.gmax_ok.resize(self.m, false);
     }
 
     /// The output fields, moved (step L7 reads nothing else), and the
@@ -2157,6 +2278,8 @@ impl<T: Real> Kernel<T> {
             cancelled: self.cancelled,
             lcol: self.lcol,
             urow: self.urow,
+            gmax: self.gmax,
+            gmax_ok: self.gmax_ok,
         };
         let elim = Elim {
             nnz_basis: self.nnz_basis,
@@ -2187,12 +2310,7 @@ impl<T: Real> Kernel<T> {
             if !self.col_lists.contains(c) {
                 continue;
             }
-            let gamma = self
-                .cols
-                .line(c)
-                .1
-                .iter()
-                .fold(T::ZERO, |g, &v| g.max(v.abs()));
+            let gamma = self.col_max(c);
             if !self.above_tau(c, gamma) {
                 self.kill(c);
                 continue;
@@ -2317,6 +2435,7 @@ impl<T: Real> Kernel<T> {
             self.row_lists.set(i, self.rows.len(i));
         }
         self.cols.clear(j);
+        self.gmax_ok[j] = false;
         self.col_lists.remove(j);
         self.dead.push(j);
     }
@@ -2503,26 +2622,17 @@ impl<T: Real> Kernel<T> {
     }
 
     /// Algorithm M.
-    fn search(&self) -> (Option<Candidate<T>>, Vec<usize>) {
-        let u = self.rel_tol;
+    fn search(&mut self) -> (Option<Candidate<T>>, Vec<usize>) {
         let limit = self.search_limit.max(1);
         let mut best: Option<Candidate<T>> = None;
         let mut dead = Vec::new();
         let mut examined = 0_usize;
-        let col_max = |j: usize| {
-            self.cols
-                .line(j)
-                .1
-                .iter()
-                .fold(T::ZERO, |g, &v| g.max(v.abs()))
-        };
-        let acceptable = |j: usize, v: T, gamma: T| self.above_tau(j, v) && !lt(v.abs(), u * gamma);
         for k in 1..=self.m {
             // M2. Columns of count k.
             let mut e = self.col_lists.first(k);
             while let Some(j) = e {
                 e = self.col_lists.next(j);
-                let gamma = col_max(j);
+                let gamma = self.col_max(j);
                 if !self.above_tau(j, gamma) {
                     dead.push(j);
                     continue;
@@ -2530,7 +2640,7 @@ impl<T: Real> Kernel<T> {
                 let mut any = false;
                 let (idx, val) = self.cols.line(j);
                 for (&i, &v) in idx.iter().zip(val) {
-                    if acceptable(j, v, gamma) {
+                    if self.acceptable(j, v, gamma) {
                         any = true;
                         let i = i as usize;
                         let c = Candidate {
@@ -2556,11 +2666,11 @@ impl<T: Real> Kernel<T> {
             while let Some(i) = e {
                 e = self.row_lists.next(i);
                 let mut any = false;
-                for (r, &j) in self.rows.indices(i).iter().enumerate() {
-                    let j = j as usize;
-                    let gamma = col_max(j);
+                for r in 0..self.rows.len(i) {
+                    let j = self.rows.index_at(i, r) as usize;
+                    let gamma = self.col_max(j);
                     let v = self.value_in_row(i, r);
-                    if acceptable(j, v, gamma) {
+                    if self.acceptable(j, v, gamma) {
                         any = true;
                         let c = Candidate {
                             i,
@@ -2584,10 +2694,59 @@ impl<T: Real> Kernel<T> {
         (best, dead)
     }
 
+    /// `s_ij = v` is acceptable in column `j` of maximum `γ_j`: `|v| > τ_j`
+    /// and `|v| ≥ u γ_j`.
+    #[inline]
+    fn acceptable(&self, j: usize, v: T, gamma: T) -> bool {
+        self.above_tau(j, v) && !lt(v.abs(), self.rel_tol * gamma)
+    }
+
+    /// `max_i |s_ij|` by a pass over column `j` (the fold of before task
+    /// LU2).
+    #[inline]
+    fn col_max_pass(&self, j: usize) -> T {
+        self.cols
+            .line(j)
+            .1
+            .iter()
+            .fold(T::ZERO, |g, &v| g.max(v.abs()))
+    }
+
+    /// Algorithm G, step G1: `γ_j`, from the cache when it is known.
+    #[inline]
+    fn col_max(&mut self, j: usize) -> T {
+        #[cfg(test)]
+        if scan_mode() == Scan::Reference {
+            return self.col_max_pass(j);
+        }
+        if self.gmax_ok[j] {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                same_bits(self.gmax[j], self.col_max_pass(j)),
+                "(G): cached max of column {j} is stale"
+            );
+            return self.gmax[j];
+        }
+        let g = self.col_max_pass(j);
+        self.gmax[j] = g;
+        self.gmax_ok[j] = true;
+        g
+    }
+
+    /// Algorithm G, step G3: an entry of magnitude `a` left column `j`.
+    #[inline]
+    fn max_removed(&mut self, j: usize, a: T) {
+        // a ≤ g_j; it may have been the maximum unless a < g_j.
+        if self.gmax_ok[j] && !lt(a, self.gmax[j]) {
+            self.gmax_ok[j] = false;
+        }
+    }
+
     /// Step L6 for column `j` of the `U` row (`u_pj`): `s_ij ← s_ij −
     /// l_ic u_pj` for the `L` column `lcol` (rows marked in `lmap`), fill-in
     /// appended to both files, then the cancellations removed in the order
-    /// of the column. `lq` and `cancelled` are work arrays.
+    /// of the column; the cached `γ_j` is dropped (Algorithm G, step G2).
+    /// `lq` and `cancelled` are work arrays.
     fn update_column(
         &mut self,
         j: usize,
@@ -2618,6 +2777,8 @@ impl<T: Real> Kernel<T> {
                 self.cols.values_mut(j)[q] += delta;
             }
         }
+        // G2. Column j changed (the cancellations below need no G3).
+        self.gmax_ok[j] = false;
         // Cancellations, in the order of the column: only the entries
         // just updated or filled can have become negligible, besides
         // negligible entries of B itself in a column never scanned.
@@ -2692,6 +2853,7 @@ impl<T: Real> Kernel<T> {
         // Column c leaves the row file through the links (Algorithm T), in
         // the order of before: the other rows first, then row p.
         self.cols.clear(c);
+        self.gmax_ok[c] = false;
         self.col_lists.remove(c);
         for (&(i, _), &t) in lcol.iter().zip(&tw) {
             let i = i as usize;
@@ -2719,6 +2881,7 @@ impl<T: Real> Kernel<T> {
                 .find(j, p32, self.rows.link(p, r))
                 .expect("row and column files agree");
             let v = self.cols.value_at(j, q);
+            self.max_removed(j, v.abs());
             remove_linked(&mut self.cols, &mut self.rows, j, q);
             urow.push((idx32(j), v));
         }

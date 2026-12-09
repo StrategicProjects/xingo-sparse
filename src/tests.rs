@@ -2820,6 +2820,116 @@ fn window_triangular_phase_matches_the_files_on_headings() {
     }
 }
 
+/// LU2: a matrix whose bump has a dense core — `core` rows and columns
+/// filled with probability `dens`/8 — inside a sparse, diagonally
+/// dominated rest, with values drawn from a few powers of two (`ties`:
+/// many equal magnitudes, so the column maximum is attained more than
+/// once and removals of the maximum happen) or from a continuum.
+fn lu2_matrix(rng: &mut Rng, m: usize, core: usize, dens: usize, ties: bool) -> CscMatrix {
+    let val = |rng: &mut Rng| {
+        let sign = if rng.chance(1, 2) { -1.0 } else { 1.0 };
+        if ties {
+            sign * [0.25, 0.5, 1.0, 2.0][rng.below(4)]
+        } else {
+            sign * (0.1 + f64::from(u32::try_from(rng.below(1 << 20)).unwrap()) / 1_048_576.0)
+        }
+    };
+    let core = core.min(m);
+    let mut t: Vec<(Row, Col, f64)> = Vec::new();
+    for j in 0..m {
+        let mut rows: Vec<usize> = Vec::new();
+        if j < core {
+            for i in 0..core {
+                if i == j || rng.chance(dens, 8) {
+                    rows.push(i);
+                }
+            }
+        } else {
+            rows.push(j);
+        }
+        for _ in 0..rng.below(3) {
+            let i = rng.below(m);
+            if !rows.contains(&i) {
+                rows.push(i);
+            }
+        }
+        for i in rows {
+            t.push((Row::from_usize(i), Col::from_usize(j), val(rng)));
+        }
+    }
+    CscMatrix::from_triplets(m, m, &t).unwrap()
+}
+
+/// LU2: the factorization with the column maxima of Algorithm G against
+/// the pass of before (`Scan::Reference`), bit for bit: the fingerprint
+/// (steps, `L`, `U` by rows and by columns in storage order, statistics)
+/// or the error.
+fn assert_lu2_same(a: &CscMatrix, opts: LuOptions, pre: Option<PreOrder>) -> Result<(), TestCaseError> {
+    use crate::factor::{Scan, with_scan};
+    let run = |mode: Scan| {
+        with_scan(mode, || {
+            let mut f = LuF64::new(opts);
+            f.set_pre_order(pre);
+            let r = f.factorize(a);
+            outcome(&f, r)
+        })
+    };
+    prop_assert_eq!(run(Scan::Auto), run(Scan::Reference));
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(96)))]
+
+    /// LU2: Algorithm G changes no bit of the factors, on bases with a
+    /// dense core (ties or no ties at the column maxima), with either
+    /// pre-order of the bump and either scale of the tolerances.
+    #[test]
+    fn cached_column_maxima_give_the_same_factors(
+        m in 2_usize..70,
+        core in 2_usize..40,
+        dens in 1_usize..8,
+        ties in any::<bool>(),
+        seed in any::<u64>(),
+        colamd in any::<bool>(),
+        column in any::<bool>(),
+    ) {
+        let mut rng = Rng::new(seed);
+        let a = lu2_matrix(&mut rng, m, core, dens, ties);
+        let opts = if column { column_scaled(LuOptions::default()) } else { LuOptions::default() };
+        assert_lu2_same(&a, opts, colamd.then_some(PreOrder::Colamd))?;
+    }
+
+    /// LU2: the same on the bases of task SX13 (singular, dead and
+    /// negligible columns, every shape).
+    #[test]
+    fn cached_column_maxima_on_sx13_bases(
+        m in 1_usize..60,
+        kind in 0_usize..5,
+        twist in 0_usize..5,
+        seed in any::<u64>(),
+        column in any::<bool>(),
+    ) {
+        let mut rng = Rng::new(seed);
+        let a = sx13_matrix(&mut rng, m, kind, twist);
+        let opts = if column { column_scaled(LuOptions::default()) } else { LuOptions::default() };
+        assert_lu2_same(&a, opts, None)?;
+    }
+}
+
+/// LU2: larger bases with a dense core, where the cache is hit, dropped
+/// by updates and by removals of the maximum many times per pivot.
+#[test]
+fn cached_column_maxima_on_large_cores() {
+    for seed in 1..13_u64 {
+        let mut rng = Rng::new(seed);
+        let m = 150 + rng.below(150);
+        let (core, dens) = (60 + rng.below(60), 1 + rng.below(3));
+        let a = lu2_matrix(&mut rng, m, core, dens, seed % 2 == 0);
+        assert_lu2_same(&a, LuOptions::default(), None).unwrap();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Generators of KKT systems (Chapters 5.15 and 5.17).
 // ---------------------------------------------------------------------------
