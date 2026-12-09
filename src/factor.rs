@@ -100,7 +100,8 @@
 //! L6. [Pivot on `(p, c)`.] Append the step `(p, c)` and the diagonal
 //!     `u_pc = s_pc`. For every other `(i, s_ic)` of column `c` record
 //!     `l_ic = s_ic / s_pc`; for every other `(p, s_pj)` of row `p` record
-//!     `u_pj = s_pj`. Remove row `p` and column `c` from `S`. Then, for each
+//!     `u_pj = s_pj` (all of them first, then their removals; section
+//!     "The column maxima"). Remove row `p` and column `c` from `S`. Then, for each
 //!     `j` of the `U` row, find the positions in column `j` of the rows of
 //!     the `L` column (one pass over column `j` against a map of those
 //!     rows) and set `s_ij ← s_ij − l_ic u_pj` for every `i` of the `L`
@@ -290,6 +291,27 @@
 //! chain of `max` in a loop that is otherwise a stream of loads. The
 //! lazy pass of G1, a branch-free fold, costs ~0.26 ns per entry.
 //!
+//! *The cache had a cost: the gathering of the `U` row.* Step M3 visits
+//! the row that becomes the pivot row `p`, so before task LU2 its passes
+//! over the columns of that row had just brought them into the cache when
+//! step L6 removed `(p, j)` from each of them. Without those passes the
+//! removals found the columns cold: on k1mushroom step L6 went from
+//! ~445 ms to ~545 ms and on cod105 by +10 % (measured), eating most of
+//! what the cache saved. A removal reads the entry `(p, j)` and the last
+//! entry of column `j`, which moves into its place; done column after
+//! column, each waits for its misses. Step L6 therefore gathers the `U`
+//! row first — for each `j` of row `p`, the position `q` of `p` in column
+//! `j` (through the twin hint) and `s_pj` — and removes the entries
+//! afterwards, in the same order. The gathering loop has no dependence
+//! between columns, so its misses overlap. The positions are the ones the
+//! single loop found: a removal from column `j` moves an entry of column
+//! `j` and rewrites the hint of the twin of that entry, which lies in its
+//! own row, not in row `p` (the entry `(p, j)` is the one removed); so no
+//! later column of the `U` row, and no hint read from row `p`, changes.
+//! The `U` row, its order and every removal are the same, bit for bit.
+//! Measured: step L6 back to ~445 ms on k1mushroom, and 2 to 4 % below
+//! its old time on cod105.
+//!
 //! *What it does not fix.* Step L6 still passes over the whole of column
 //! `j` to find the rows of the `L` column: on k1mushroom 5.2·10⁸ reads
 //! (~55 % of the factorization after task LU2), for ~67 multipliers per
@@ -306,7 +328,8 @@
 //! how it is read.
 //!
 //! Cost. G1 costs a pass over column `j` once per change of the column at
-//! most (the first query after it); G2 and G3 cost `O(1)`. Algorithm M
+//! most (the first query after it); G2 and G3 cost `O(1)`; the gathering
+//! of the `U` row costs nothing beyond the loop it splits. Algorithm M
 //! then costs `O(r_i)` per row it examines plus those passes, instead of
 //! `O(Σ_j c_j)` over the columns of every row it examines.
 //!
@@ -1762,15 +1785,16 @@ pub(crate) fn triangular_snapshots<T: Real, C: ColumnSource<T>>(
     (snap(&new), snap(&old))
 }
 
-/// How Algorithm M finds `γ_j` in the tests of task LU2: with
-/// Algorithm G (`Auto`, what production always runs) or with the pass of
-/// before (`Reference`); the two must give the same factors.
+/// How the elimination runs in the tests of task LU2: with Algorithm G
+/// and the gathered `U` row (`Auto`, what production always runs) or with
+/// a pass over the column for every `γ_j` and the single loop of removals
+/// of before (`Reference`); the two must give the same factors.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scan {
     /// Algorithm G.
     Auto,
-    /// A pass over the column for every `γ_j`.
+    /// The passes and the single removal loop of before task LU2.
     Reference,
 }
 
@@ -1779,10 +1803,18 @@ thread_local! {
     static SCAN: core::cell::Cell<Scan> = const { core::cell::Cell::new(Scan::Auto) };
 }
 
-/// The scan mode of this thread.
-#[cfg(test)]
-fn scan_mode() -> Scan {
-    SCAN.with(core::cell::Cell::get)
+/// `true` iff this thread runs the reference of the tests of task LU2:
+/// always `false` outside the tests.
+#[inline]
+fn reference_scan() -> bool {
+    #[cfg(test)]
+    {
+        SCAN.with(core::cell::Cell::get) == Scan::Reference
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Runs `f` with the scan mode `mode` on this thread (tests of task LU2).
@@ -2715,8 +2747,7 @@ impl<T: Real> Kernel<T> {
     /// Algorithm G, step G1: `γ_j`, from the cache when it is known.
     #[inline]
     fn col_max(&mut self, j: usize) -> T {
-        #[cfg(test)]
-        if scan_mode() == Scan::Reference {
+        if reference_scan() {
             return self.col_max_pass(j);
         }
         if self.gmax_ok[j] {
@@ -2871,19 +2902,43 @@ impl<T: Real> Kernel<T> {
 
         // U row: the other entries of row p, removed from their columns
         // through the links (which leaves row p itself unchanged); row p is
-        // cleared afterwards.
+        // cleared afterwards. The entries are first gathered — their
+        // positions `q` in `tw`, free again — and then removed: a removal
+        // from column j moves an entry of column j and rewrites the hint of
+        // its twin in another row, never an entry of row p, so the
+        // positions are those the removals of one pass would find, and the
+        // gathering loop has no dependence from one column to the next.
         let mut urow = core::mem::take(&mut self.urow);
         urow.clear();
-        for r in 0..self.rows.len(p) {
-            let j = self.rows.index_at(p, r) as usize;
-            let q = self
-                .cols
-                .find(j, p32, self.rows.link(p, r))
-                .expect("row and column files agree");
-            let v = self.cols.value_at(j, q);
-            self.max_removed(j, v.abs());
-            remove_linked(&mut self.cols, &mut self.rows, j, q);
-            urow.push((idx32(j), v));
+        tw.clear();
+        if reference_scan() {
+            // The single loop of before task LU2 (tests only).
+            for r in 0..self.rows.len(p) {
+                let j = self.rows.index_at(p, r) as usize;
+                let q = self
+                    .cols
+                    .find(j, p32, self.rows.link(p, r))
+                    .expect("row and column files agree");
+                let v = self.cols.value_at(j, q);
+                remove_linked(&mut self.cols, &mut self.rows, j, q);
+                urow.push((idx32(j), v));
+            }
+        } else {
+            for r in 0..self.rows.len(p) {
+                let j = self.rows.index_at(p, r) as usize;
+                let q = self
+                    .cols
+                    .find(j, p32, self.rows.link(p, r))
+                    .expect("row and column files agree");
+                urow.push((idx32(j), self.cols.value_at(j, q)));
+                tw.push(q);
+            }
+            for (&(j, v), &q) in urow.iter().zip(&tw) {
+                let j = j as usize;
+                debug_assert_eq!(self.cols.index_at(j, q), p32, "gathered position of row p");
+                self.max_removed(j, v.abs());
+                remove_linked(&mut self.cols, &mut self.rows, j, q);
+            }
         }
         self.rows.clear(p);
         self.row_lists.remove(p);
