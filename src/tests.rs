@@ -3023,3 +3023,203 @@ pub(crate) mod kkt_gen {
         (0..n).map(|_| 2.0 * r.unit() - 1.0).collect()
     }
 }
+
+// ---------------------------------------------------------------------------
+// LU1 — the dense tail of the bump (step L5″, Algorithm K).
+// ---------------------------------------------------------------------------
+
+/// The dense tail without the gate of task LU3 (`n_min = 0`): the test
+/// bases are far below the default order 300.
+fn dense_tail(delta: f64) -> LuF64 {
+    LuF64::new(LuOptions {
+        dense_tail_density: delta,
+        dense_tail_min_order: 0,
+        ..LuOptions::default()
+    })
+}
+
+/// Off by default, kept by Rule P, and only a non-negative, non-NaN `δ`
+/// is valid.
+#[test]
+fn dense_tail_density_defaults_to_off() {
+    assert!(LuOptions::default().dense_tail_density.is_infinite());
+    assert!(
+        LuOptions::for_scalar::<f32>()
+            .dense_tail_density
+            .is_infinite()
+    );
+    // With δ = ∞ the factors are those of the default, bit for bit (K1).
+    let mut rng = Rng::new(11);
+    let (a, basis) = gen_basis(&mut rng, 30, DENSE, 0);
+    let f0 = factor_ok(&basis, &a);
+    let mut f1 = dense_tail(f64::INFINITY);
+    fz(&mut f1, &basis, &a).unwrap();
+    let (t0, t1) = (
+        f0.triangular_factors().unwrap(),
+        f1.triangular_factors().unwrap(),
+    );
+    assert_eq!(t0.row_perm.fwd, t1.row_perm.fwd);
+    assert_eq!(t0.col_perm.fwd, t1.col_perm.fwd);
+    let bits = |m: &CscMatrix| m.val.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&t0.l), bits(&t1.l));
+    assert_eq!(bits(&t0.u), bits(&t1.u));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(96)))]
+
+    /// (K2) and (F4) with the dense tail: `L U = P B Q`, the solves agree
+    /// with the dense oracle, every pivot of the bump is taken (or the
+    /// basis is reported singular exactly when the sparse path says so).
+    #[test]
+    fn dense_tail_equals_pbq_and_solves_match_oracle(
+        m in 1_usize..40, kind in 0_usize..4, which in 0_usize..3, seed in any::<u64>()
+    ) {
+        let delta = [0.0, 0.3, 0.7][which];
+        let mut rng = Rng::new(seed);
+        let (a, basis) = gen_basis(&mut rng, m, shape_of(kind), 0);
+        let mut f = dense_tail(delta);
+        fz(&mut f, &basis, &a).unwrap();
+        prop_assert!(f.check_invariants().is_ok(), "{:?}", f.check_invariants());
+        let b = dense_basis(&basis, &a);
+        prop_assert!(lu_residual(&f, &b) < 1e-15, "residual {}", lu_residual(&f, &b));
+        let s = *f.stats();
+        prop_assert!(!s.growth_exceeded && s.growth < 1e6, "growth {}", s.growth);
+        prop_assert_eq!(s.col_singletons + s.row_singletons + s.markowitz_pivots, m);
+        let rhs = rng.dense_ints(m);
+        let x = ftran_vec(&mut f, &rhs);
+        let x_ref = dense_solve(&b, &rhs).unwrap();
+        prop_assert!(rel_err(&x, &x_ref) < 1e-9, "ftran error {}", rel_err(&x, &x_ref));
+        let y = btran_vec(&mut f, &rhs);
+        let y_ref = dense_solve(&transpose(&b), &rhs).unwrap();
+        prop_assert!(rel_err(&y, &y_ref) < 1e-9, "btran error {}", rel_err(&y, &y_ref));
+    }
+
+    /// The updates work on a factor with a dense tail as on any other.
+    #[test]
+    fn dense_tail_updates_match_refactorization(m in 2_usize..30, kind in 0_usize..4, k in 1_usize..20, seed in any::<u64>()) {
+        let mut rng = Rng::new(seed);
+        let (a, mut basis) = gen_basis(&mut rng, m, shape_of(kind), 0);
+        let mut f = dense_tail(0.0);
+        fz(&mut f, &basis, &a).unwrap();
+        for _ in 0..k {
+            let r = rng.below(m);
+            let i = rng.below(m);
+            let entering = ColumnRef::Logical(Row::from_usize(i), Sign::Plus);
+            if basis.contains(&entering) {
+                continue;
+            }
+            let mut alpha = SparseVec::new(m);
+            entering.for_each_entry(&a, |i, v| alpha.set(i, v));
+            f.ftran_for_update(&mut alpha);
+            let alpha_r = alpha.get(u32::try_from(r).unwrap());
+            if alpha_r.abs() < 1e-3 {
+                continue;
+            }
+            basis[r] = entering;
+            if f.update(r, alpha_r) != Ok(UpdateOutcome::Updated) {
+                fz(&mut f, &basis, &a).unwrap();
+            }
+            let b = dense_basis(&basis, &a);
+            let rhs = rng.dense_ints(m);
+            let x = ftran_vec(&mut f, &rhs);
+            prop_assert!(backward_err(&b, &x, &rhs) < 1e-9, "ftran residual {}", backward_err(&b, &x, &rhs));
+        }
+    }
+}
+
+/// The bits of `L` and `U` and the permutations of a factor.
+fn factor_bits(f: &LuF64) -> (Vec<u32>, Vec<u32>, Vec<u64>, Vec<u64>) {
+    let t = f.triangular_factors().unwrap();
+    let bits = |m: &CscMatrix| m.val.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    (
+        t.row_perm.fwd.clone(),
+        t.col_perm.fwd.clone(),
+        bits(&t.l),
+        bits(&t.u),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(96)))]
+
+    /// (K1) with the gate of task LU3: when `n_min` exceeds the order of
+    /// the bump the gate refuses and the factors are those of `δ = ∞`, bit
+    /// for bit, for any finite `δ`; with `n_min = 0` they are those of the
+    /// density test alone; and in between the factor is a valid one.
+    #[test]
+    fn dense_gate_refuses_bit_for_bit(
+        m in 1_usize..40, kind in 0_usize..4, which in 0_usize..3, gate in 0_usize..12, seed in any::<u64>()
+    ) {
+        let delta = [0.0, 0.3, 0.7][which];
+        let mut rng = Rng::new(seed);
+        let (a, basis) = gen_basis(&mut rng, m, shape_of(kind), 0);
+        let gated = |n_min: usize| {
+            let mut f = LuF64::new(LuOptions { dense_tail_density: delta, dense_tail_min_order: n_min, ..LuOptions::default() });
+            fz(&mut f, &basis, &a).unwrap();
+            f
+        };
+        let off = factor_ok(&basis, &a);
+        let ungated = {
+            let mut f = dense_tail(delta);
+            fz(&mut f, &basis, &a).unwrap();
+            f
+        };
+        prop_assert_eq!(factor_bits(&gated(m + 1)), factor_bits(&off));
+        prop_assert_eq!(factor_bits(&gated(0)), factor_bits(&ungated));
+        let f = gated(gate);
+        prop_assert!(f.check_invariants().is_ok(), "{:?}", f.check_invariants());
+        let b = dense_basis(&basis, &a);
+        prop_assert!(lu_residual(&f, &b) < 1e-15, "residual {}", lu_residual(&f, &b));
+        // Every factor is either the gated-off one or the ungated one: the
+        // gate decides once, at the first round where the density test
+        // passes (n_r and n_c only shrink).
+        let g = factor_bits(&f);
+        prop_assert!(g == factor_bits(&off) || g == factor_bits(&ungated));
+    }
+}
+
+/// The gate is off by default (`n_min = 0`: the density test alone) and
+/// kept by Rule P.
+#[test]
+fn dense_gate_default_and_rule_p() {
+    assert_eq!(
+        LuOptions::default().dense_tail_min_order,
+        LuOptions::for_scalar::<f32>().dense_tail_min_order
+    );
+}
+
+/// Singular bases are diagnosed with the same deficiency by the dense
+/// tail (the dead columns of step K3) and repairable as before.
+#[test]
+fn dense_tail_diagnoses_singular_bases() {
+    let mut rng = Rng::new(7);
+    let (a, basis) = gen_basis(&mut rng, 12, DENSE, 0);
+    let structural: Vec<usize> = (0..12)
+        .filter(|&k| matches!(basis[k], ColumnRef::Structural(_)))
+        .collect();
+    assert!(structural.len() >= 2);
+    let mut dup = basis.clone();
+    dup[structural[0]] = dup[structural[1]];
+    for delta in [0.0, 0.3] {
+        let mut f = dense_tail(delta);
+        let e = fz(&mut f, &dup, &a).unwrap_err();
+        let mut g = LuF64::default();
+        let e0 = fz(&mut g, &dup, &a).unwrap_err();
+        let (
+            LuError::Singular {
+                rank_deficiency: d, ..
+            },
+            LuError::Singular {
+                rank_deficiency: d0,
+                ..
+            },
+        ) = (&e, &e0)
+        else {
+            panic!("expected Singular, got {e:?} / {e0:?}");
+        };
+        assert_eq!(d, d0);
+        assert_repairable(&dup, &a, &e, *d);
+        assert!(!f.is_valid());
+    }
+}

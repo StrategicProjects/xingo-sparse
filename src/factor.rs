@@ -97,6 +97,18 @@
 //!     pivoting inside a fixed column order, as UMFPACK and SuperLU do.
 //!     With `pre_order = None` step L5 runs exactly as before, so the
 //!     factors are bit for bit those of the second edition.
+//! L5″. [Dense tail; only with a finite [`LuOptions::dense_tail_density`]
+//!     `δ`, tasks LU1 and LU3.] At the top of every round of step L5, after the
+//!     empty columns are removed: if `S` has `n_c ≥ 1` active columns,
+//!     `n_r` active rows, `nnz(S) ≥ δ n_r n_c` entries (the density test)
+//!     *and* `min(n_r, n_c) ≥ n_min`
+//!     ([`LuOptions::dense_tail_min_order`], the gate of task LU3), finish the bump by Algorithm K (section "The
+//!     dense tail of the bump") and go to L7. With `δ = ∞` (the default
+//!     of [`LuOptions`]; the simplex method of `xingo-simplex` uses `δ =
+//!     0.5`) the test never passes and step L5 runs exactly as before. The gate
+//!     is tested only while the density test passes; since `n_r` and
+//!     `n_c` only shrink, once the gate refuses it refuses for the rest of
+//!     the bump, and the round need not test again (section "The gate").
 //! L6. [Pivot on `(p, c)`.] Append the step `(p, c)` and the diagonal
 //!     `u_pc = s_pc`. For every other `(i, s_ic)` of column `c` record
 //!     `l_ic = s_ic / s_pc`; for every other `(p, s_pj)` of row `p` record
@@ -146,6 +158,148 @@
 //! minimum, and the full search would cost `O(nnz(S))` per pivot. If M
 //! returns no pivot and no dead column, every active column was examined
 //! and found empty, so L5 terminates.
+//!
+//! ## The dense tail of the bump (task LU1)
+//! The Markowitz search keeps `S` sparse only while there is sparsity to
+//! keep. On some simplex bases the bump fills in after a few dozen pivots:
+//! on the bases of the strong branching of cod105 (`m` = 1 025, a bump of
+//! ~694 pivots) `S` has density 0.06 when the bump starts, 0.30 after 116
+//! Markowitz pivots (578 × 578 left), 0.70 after 201, and is full from
+//! pivot ~300 on. From then on step L6 is dense Gaussian elimination done
+//! through the two linked files — a pass over column `j` to find the rows
+//! of the `L` column, a push to both files per fill, a test per entry —
+//! about 6 ns per entry touched: 94 % of the 0.22–0.25 s of the
+//! factorization. The usual cure (MA48, Suhl & Suhl's switch, HiGHS's
+//! dense kernel of HFactor) is to move `S` into a dense array once it is
+//! dense enough and finish there.
+//!
+//! *Notation.* `δ` = [`LuOptions::dense_tail_density`]. At the switch `S` has
+//! active rows `R = (i_0, …, i_{n_r−1})` and active columns `C = (j_0, …,
+//! j_{n_c−1})`, both in increasing index order, and `D` is the dense
+//! `n_r × n_c` array (column-major) with `D[r, c] = s_{i_r j_c}` (zero
+//! where `S` has no entry). `π` is a permutation of the positions `0..n_r`
+//! of the rows (position `k` holds row `i_{π(k)}`); `k` counts the pivots
+//! taken in `D`.
+//!
+//! Algorithm K (dense elimination of the tail, partial pivoting).
+//! K1. [Load.] Build `R`, `C`, `D` and `π = identity`; `k ← 0`.
+//! K2. [Next column.] For `c = 0, 1, …, n_c − 1`, with `j = j_c`:
+//! K3. [Pivot search.] Let `γ = max_{r ≥ k} |D[r, c]|` and `r*` the first
+//!     position attaining it (none if `k = n_r`). If `γ ≤ τ_j` (or `k =
+//!     n_r`) column `j` is dead: record it and go to K2 with the next `c`.
+//! K4. [Interchange.] Swap positions `k` and `r*` in every column of `D`
+//!     and in `π`.
+//! K5. [Multipliers.] `d ← D[k, c]`. For `r > k`: if `|D[r, c]| ≤ ε_j`
+//!     set `D[r, c] ← 0`, else `D[r, c] ← D[r, c] / d`.
+//! K6. [Update.] For every later column `c' > c` (with `j' = j_{c'}`): `t
+//!     ← D[k, c']`; if `|t| ≤ ε_{j'}` set `D[k, c'] ← 0` and skip the
+//!     column; else `D[r, c'] ← D[r, c'] − D[r, c] · t` for `r > k`. Record
+//!     the pivot `(k, c)`; `k ← k + 1`.
+//! K7. [Record.] For the pivots `(k, c)` in the order they were taken:
+//!     step L6's record of the pivot on `(i_{π(k)}, j_c)` with diagonal
+//!     `D[k, c]`, the `L` column `{(i_{π(r)}, D[r, c]) : r > k, D[r, c] ≠
+//!     0}` in increasing `r`, and the `U` row `{(j_{c'}, D[k, c']) : (k',
+//!     c') a later pivot, D[k, c'] ≠ 0}` in the order of the pivots. The
+//!     dead columns of K3 join the dead list (L7 then reports
+//!     [`LuError::Singular`]); `S` is emptied.
+//!
+//! *Why it is Gaussian elimination of `S`.* Steps K4–K6 are step L6 on the
+//! pivot `(i_{π(k)}, j_c)` written on the dense array: K5 forms the `L`
+//! column, K6 subtracts `l_{ic} u_{pj}` from every entry of the trailing
+//! block, and the interchanges of K4 only rename positions (a row keeps
+//! its identity `i_{π(r)}` and its values travel with it, so K7 reads the
+//! final `π`). The difference from step L6 is in what is *stored*: step L6
+//! drops an entry as soon as it falls to `ε_j`, K5 and K6 drop it only
+//! when it becomes a multiplier or an entry of the pivot row — before
+//! that a negligible entry keeps being updated, a perturbation of the
+//! order of `ε_j` per entry, the same order as the drop itself. The pivot
+//! order differs too: partial pivoting in the order of `C` instead of
+//! Markowitz's merit, so the factors are not those of step L5, and
+//! `|l_{ic}| ≤ 1` for every multiplier of the tail (the growth of the tail
+//! is at most `2^{n_c − 1}` in theory and small in practice, Higham 2002,
+//! §9.4).
+//!
+//! *Cost.* `Σ_k (n_r − k)(n_c − k) ≈ n³/3` multiply-adds for `n = n_r =
+//! n_c`, on contiguous columns (the inner loop of K6 is an `axpy`), plus
+//! `O(n_r n_c)` for K1 and K7 and the memory of `D`. Measured on the four
+//! cod105 bases of task LU1 (Apple M2 Pro, one thread): the factorization
+//! goes from 223–251 ms to 32–33 ms with `δ = 0.3` (tail ≈ 580 × 580,
+//! 21–23 ms of it in Algorithm K); the factors grow from `nnz(L + U) ≈
+//! 2.4·10⁵` to `≈ 3.5·10⁵` (FTRAN of a unit vector 1.4× slower, BTRAN
+//! 1.65×); the residuals of the solves fall from `~3·10⁻¹⁰` to
+//! `~5·10⁻¹³` (growth 10 instead of 10⁴, partial pivoting instead of the
+//! threshold `u = 0.01`). On k1mushroom (`m` = 16 466, bump 4 292) `S`
+//! reaches density 0.3 only 417 pivots from the end, and no `δ` helps:
+//! the time of that factorization is not in the tail (Algorithm M and the
+//! passes over long columns of step L6).
+//!
+//! *The test of L5″.* `nnz(S)` is kept as a counter (step L4′ sets it;
+//! L2's removals, L6's removals, fill and cancellations update it), so the
+//! test costs `O(1)` per round; it is compared with `δ n_r n_c` through
+//! [`crate::real::lt`]. `n_r` counts the rows still in the count lists,
+//! including rows that have lost every entry (they stay unpivoted and
+//! L7 reports them with the dead columns).
+//!
+//! *The gate (task LU3).* With the density test alone (task LU1, `δ =
+//! 0.3` on every factorization) the solver lost 15 % of CPU on the guard
+//! of D-0232, although no factorization got slower: the cost was in the
+//! solves. The dense tail stores the whole `n_r × n_c` block in `L + U`
+//! (zeros excepted), where step L5 keeps whatever sparsity is left, so
+//! every FTRAN and BTRAN of the factor's lifetime pays for the difference,
+//! and the path of the method changes on every basis that has a dense
+//! tail at all. A tail pays when the time it saves in the factorization
+//! exceeds what it adds to the solves:
+//! ```text
+//!   saved ≈ (c_s ρ̄ − c_d) n³ / 3,   added ≈ c_v N (n² − f),
+//! ```
+//! with `n` the order of the tail, `ρ̄` the mean density the sparse path
+//! would see on it (it fills: `ρ̄ ≥ δ`), `c_s` and `c_d` the cost of one
+//! multiply-add through the linked files and in the dense array, `c_v`
+//! the cost of one entry of `L + U` in a solve, `N` the solves before the
+//! next factorization and `f` the fill the sparse path would leave
+//! anyway. The left side grows as `n³`, the right as `n²`: there is an
+//! order `n_min` below which the tail never pays. `n_min` is the gate.
+//! It does not depend on the scalar (structure, Rule P) and is a single
+//! comparison of two counts already known to the test of L5″.
+//!
+//! *Measured (task LU3, Apple M2 Pro, with a probe that records, on the
+//! path of `δ = ∞`, the first round where `nnz(S) ≥ δ n_r n_c` and the
+//! time from there to the end of the bump).* On cod105 the sparse path
+//! spends `≈ 0.82 ns · n³` on the tail at every order from 100 to 600 and
+//! leaves `f ≈ 0.68 n²` entries; Algorithm K spends `≈ 0.08–0.11 ns ·
+//! n³`. On k1mushroom (tails of order ≈ 400 at `δ = 0.3`) the sparse path
+//! spends only `≈ 0.25 ns · n³` and leaves `f ≈ 0.30 n²`: the tail saves
+//! ~10 ms of a 410 ms factorization and makes the factor 2.3 times denser
+//! on the tail, and with `δ = 0.3`, `n_min = 300` the run of 15 000
+//! iterations took 40 699 iterations instead of 32 445 and 448 s instead
+//! of 335 s. qap10 (tails of order 100–199) is where the ungated switch
+//! of task LU1 tripled the iterations; the instances of D-0232 whose CPU
+//! grew most (neos-3402294-bobin, swath3, mas76, supportcase7, unitcal_7,
+//! enlight_hard, neos-860300, air05, rocI-4-11) have tails below order
+//! 100. With `δ = 0.5` the tails of k1mushroom start at order ≈ 230 and
+//! those of cod105 at 300–600. Hence the default `n_min = 300` here and
+//! `δ = 0.5` in the simplex method (`xingo-simplex`, `SimplexOptions::
+//! factor`), while [`LuOptions::default`] keeps `δ = ∞`: the tail is
+//! taken on 364 of the 515 factorizations of cod105 (each 4.7× faster;
+//! the root with `--node-limit 1` 208.9 → 93.8 s) and on none of the 13
+//! other instances measured, whose path is that of `δ = ∞`. On the
+//! guard GD1 (150 pairs) 149 pairs are identical to `δ = ∞` and only
+//! cod105 differs; solved 113 = 113. Decision D-0239; the measurements
+//! are in the report of task LU3.
+//!
+//! (K1) With `δ = ∞` Algorithm K never runs and the factors are those of
+//!      step L5, bit for bit. The same holds for a finite `δ` on every
+//!      factorization where the gate refuses: Algorithm K does not run and
+//!      the rounds of step L5 are those of `δ = ∞`.
+//! (K3) Algorithm K runs only on a tail with `min(n_r, n_c) ≥ n_min`, at
+//!      the first round where the density test passes (checked by
+//!      `debug_assert!` at step K1); the factors are then those of the
+//!      density test alone (`n_min = 0`), so for every `n_min` the factor
+//!      is one of the two (property test `dense_gate_refuses_bit_for_bit`).
+//! (K2) After Algorithm K every column of `C` is pivoted or dead, every
+//!      multiplier of the tail has `|l| ≤ 1`, and (F1)–(F4) hold (checked
+//!      by the tests and, in debug builds, by `check_invariants` after
+//!      step L7).
 //!
 //! ## Invariants
 //! Checked by [`LuFactor::check_invariants`] in the tests and after every
@@ -558,7 +712,10 @@
 //! technique", SIAM J. Numer. Anal. 17, 1980 (restricted search);
 //! Maros (2003), ch. 5 (§5.4 LU of the basis) and ch. 8 (§8.2 bump);
 //! Davis, *Direct Methods for Sparse Linear Systems* (2006), ch. 6; Duff,
-//! Erisman & Reid (1986), ch. 7 and §9.4.
+//! Erisman & Reid (1986), ch. 7 and §9.4; Duff & Reid, "The design of
+//! MA48", ACM TOMS 22(2), 1996, §3.4 (switch to full code); Higham,
+//! *Accuracy and Stability of Numerical Algorithms*, 2nd ed. (2002), §9.4
+//! (growth of partial pivoting).
 
 use crate::basis::ColumnSource;
 use crate::error::LuError;
@@ -673,6 +830,26 @@ pub struct LuOptions {
     /// Forrest–Tomlin update and the solves are not affected. Structure,
     /// not noise: [`LuOptions::for_scalar`] keeps it (Rule P, P2).
     pub tol_scale: TolScale,
+    /// Density `δ` of the active submatrix of the bump at or above which
+    /// the factorization finishes the bump by dense Gaussian elimination
+    /// with partial pivoting (step L5″, Algorithm K of the module
+    /// documentation, tasks LU1 and LU3). `f64::INFINITY` (the default)
+    /// never switches: the factors are those of every earlier version, bit
+    /// for bit. `0.0` switches at the first round of the bump. The simplex
+    /// method of `xingo-simplex` uses `0.5` (D-0239). Structure, not
+    /// noise: [`LuOptions::for_scalar`] keeps it (Rule P, P2).
+    pub dense_tail_density: f64,
+    /// The gate of step L5″ (task LU3): the dense tail is
+    /// taken only when the active submatrix still has at least this many
+    /// rows and columns, `min(n_r, n_c) ≥ n_min`, at a round where the
+    /// density test passes. Below that order the time saved in the
+    /// factorization does not pay for the denser factor in the solves
+    /// (module documentation, "The gate"). Default `300` (measured there
+    /// with `dense_tail_density = 0.5`; D-0239). `0` leaves only the
+    /// density test (the behaviour of task LU1). Irrelevant while
+    /// `dense_tail_density` is infinite. Structure, not noise: kept by
+    /// `for_scalar`.
+    pub dense_tail_min_order: usize,
 }
 
 /// The scale of the absolute pivot tolerance and of the drop tolerance
@@ -698,6 +875,10 @@ pub enum PreOrder {
     Colamd,
 }
 
+/// The default of [`LuOptions::dense_tail_min_order`] (task LU3; measured in
+/// the module documentation, "The gate").
+const DENSE_TAIL_MIN_ORDER_DEFAULT: usize = 300;
+
 /// The default of [`LuOptions::update_multiplier_limit`] (task L1.8; the
 /// experiment is in the documentation of the field).
 const MULT_DEFAULT: f64 = 1e6;
@@ -717,6 +898,8 @@ impl Default for LuOptions {
             drop_tol: 1e-12,
             update_multiplier_limit: MULT_DEFAULT,
             tol_scale: TolScale::Absolute,
+            dense_tail_density: f64::INFINITY,
+            dense_tail_min_order: DENSE_TAIL_MIN_ORDER_DEFAULT,
         }
     }
 }
@@ -756,6 +939,8 @@ impl LuOptions {
             && finite_nonneg(self.drop_tol)
             && finite_nonneg(self.update_stability_tol)
             && lt(0.0, self.update_multiplier_limit)
+            && !self.dense_tail_density.is_nan()
+            && !lt(self.dense_tail_density, 0.0)
     }
 }
 
@@ -1849,6 +2034,13 @@ struct LuWork<T: Real> {
     urow: Vec<(u32, T)>,
     gmax: Vec<T>,
     gmax_ok: Vec<bool>,
+    /// Algorithm K: rows, columns, row positions, row map, pivots, array.
+    d_rows: Vec<usize>,
+    d_cols: Vec<usize>,
+    d_perm: Vec<usize>,
+    d_loc: Vec<usize>,
+    d_piv: Vec<usize>,
+    dense: Vec<T>,
 }
 
 impl<T: Real> Default for LuWork<T> {
@@ -1871,6 +2063,12 @@ impl<T: Real> Default for LuWork<T> {
             urow: Vec::new(),
             gmax: Vec::new(),
             gmax_ok: Vec::new(),
+            d_rows: Vec::new(),
+            d_cols: Vec::new(),
+            d_perm: Vec::new(),
+            d_loc: Vec::new(),
+            d_piv: Vec::new(),
+            dense: Vec::new(),
         }
     }
 }
@@ -2100,6 +2298,20 @@ struct Kernel<T: Real> {
     win: Windows<T>,
     /// Capacities of the lines of the files (step L4′).
     caps: Vec<usize>,
+    /// `δ` of step L5″ and `nnz(S)` in the files (from step L4′ on).
+    dense_tail_density: f64,
+    /// `n_min` of the gate of step L5″, and whether the gate has refused
+    /// (it then refuses for the rest of the bump).
+    dense_tail_min_order: usize,
+    dense_closed: bool,
+    active_nnz: usize,
+    /// Work arrays of Algorithm K (see [`LuWork`]).
+    d_rows: Vec<usize>,
+    d_cols: Vec<usize>,
+    d_perm: Vec<usize>,
+    d_loc: Vec<usize>,
+    d_piv: Vec<usize>,
+    dense: Vec<T>,
     nnz_basis: usize,
     max_basis: T,
     step_row: Vec<u32>,
@@ -2158,6 +2370,7 @@ impl<T: Real> Candidate<T> {
 impl<T: Real> Kernel<T> {
     /// Step L1. The files of `S` stay empty until step L4′
     /// ([`Kernel::load_files`]).
+    #[allow(clippy::too_many_lines)] // one move per work array
     fn load<C: ColumnSource<T>>(basis: &C, opts: LuOptions, work: LuWork<T>) -> Self {
         let m = basis.m();
         let abs_tol = T::from_f64(opts.abs_pivot_tol);
@@ -2180,6 +2393,12 @@ impl<T: Real> Kernel<T> {
             mut urow,
             gmax,
             gmax_ok,
+            d_rows,
+            d_cols,
+            d_perm,
+            d_loc,
+            d_piv,
+            dense,
         } = work;
         win.load(basis);
         // τ_j and ε_j from β_j (TolScale::Column only).
@@ -2244,6 +2463,16 @@ impl<T: Real> Kernel<T> {
             gmax_ok,
             win,
             caps,
+            dense_tail_density: opts.dense_tail_density,
+            dense_tail_min_order: opts.dense_tail_min_order,
+            dense_closed: false,
+            active_nnz: 0,
+            d_rows,
+            d_cols,
+            d_perm,
+            d_loc,
+            d_piv,
+            dense,
             max_basis,
             step_row: Vec::with_capacity(m),
             step_col: Vec::with_capacity(m),
@@ -2283,6 +2512,7 @@ impl<T: Real> Kernel<T> {
                 self.rows.push_linked(i, w.a_col[e], T::ZERO, w.c_pos[e]);
             }
         }
+        self.active_nnz = w.c_len.iter().sum();
         debug_assert_eq!(check_links(&self.cols, &self.rows, true), Ok(()));
         // Algorithm G: no maximum is known yet.
         self.gmax.clear();
@@ -2312,6 +2542,12 @@ impl<T: Real> Kernel<T> {
             urow: self.urow,
             gmax: self.gmax,
             gmax_ok: self.gmax_ok,
+            d_rows: self.d_rows,
+            d_cols: self.d_cols,
+            d_perm: self.d_perm,
+            d_loc: self.d_loc,
+            d_piv: self.d_piv,
+            dense: self.dense,
         };
         let elim = Elim {
             nnz_basis: self.nnz_basis,
@@ -2461,6 +2697,7 @@ impl<T: Real> Kernel<T> {
         // Its entries leave the row file one by one (Algorithm T; removals
         // from the rows leave column j unchanged), then the column is
         // cleared as a whole.
+        self.active_nnz -= self.cols.len(j);
         for q in 0..self.cols.len(j) {
             let (i, r) = self.row_twin(j, q);
             remove_linked(&mut self.rows, &mut self.cols, i, r);
@@ -2631,6 +2868,11 @@ impl<T: Real> Kernel<T> {
             if self.col_lists.size() == 0 {
                 return;
             }
+            // L5″. The dense tail.
+            if self.dense_due() {
+                self.dense_phase();
+                return;
+            }
             let (best, dead) = self.search();
             let killed = !dead.is_empty();
             for j in dead {
@@ -2651,6 +2893,155 @@ impl<T: Real> Kernel<T> {
                 }
             }
         }
+    }
+
+    /// The test of step L5″: `nnz(S) ≥ δ n_r n_c` with a finite `δ`.
+    /// and the gate `min(n_r, n_c) ≥ n_min` (task LU3).
+    fn dense_due(&mut self) -> bool {
+        if !self.dense_tail_density.is_finite() || self.dense_closed {
+            return false;
+        }
+        debug_assert_eq!(
+            self.active_nnz,
+            (0..self.m).map(|j| self.cols.len(j)).sum::<usize>(),
+            "nnz(S) counter"
+        );
+        let (nr, nc) = (self.row_lists.size(), self.col_lists.size());
+        #[allow(clippy::cast_precision_loss)] // counts far below 2^53
+        let (nnz, cells) = (self.active_nnz as f64, (nr * nc) as f64);
+        if nc == 0 || lt(nnz, self.dense_tail_density * cells) {
+            return false;
+        }
+        // The gate: n_r and n_c only shrink, so a refusal is final.
+        if nr.min(nc) < self.dense_tail_min_order {
+            self.dense_closed = true;
+            return false;
+        }
+        true
+    }
+
+    /// Algorithm K: the rest of the bump by dense Gaussian elimination with
+    /// partial pivoting (steps K1–K7 of the module documentation).
+    #[allow(clippy::too_many_lines)] // steps K1–K7 in one place
+    fn dense_phase(&mut self) {
+        // K1. Rows, columns and the dense array (work arrays reused).
+        let mut rows = core::mem::take(&mut self.d_rows);
+        let mut cols = core::mem::take(&mut self.d_cols);
+        let mut perm = core::mem::take(&mut self.d_perm);
+        let mut loc = core::mem::take(&mut self.d_loc);
+        let mut pivots = core::mem::take(&mut self.d_piv);
+        let mut a = core::mem::take(&mut self.dense);
+        rows.clear();
+        rows.extend((0..self.m).filter(|&i| self.row_lists.contains(i)));
+        cols.clear();
+        cols.extend((0..self.m).filter(|&j| self.col_lists.contains(j)));
+        let (nr, nc) = (rows.len(), cols.len());
+        debug_assert!(
+            nr.min(nc) >= self.dense_tail_min_order,
+            "(K3) the gate passed"
+        );
+        loc.clear();
+        loc.resize(self.m, NIL);
+        for (r, &i) in rows.iter().enumerate() {
+            loc[i] = r;
+        }
+        a.clear();
+        a.resize(nr * nc, T::ZERO);
+        for (c, &j) in cols.iter().enumerate() {
+            let (idx, val) = self.cols.line(j);
+            for (&i, &v) in idx.iter().zip(val) {
+                a[c * nr + loc[i as usize]] = v;
+            }
+        }
+        perm.clear();
+        perm.extend(0..nr);
+        pivots.clear();
+        let mut k = 0;
+        // K2.
+        for c in 0..nc {
+            let j = cols[c];
+            // K3. Partial pivoting: the first entry of largest magnitude.
+            let mut best = k;
+            let mut gamma = T::ZERO;
+            for (r, &v) in a[c * nr..(c + 1) * nr].iter().enumerate().skip(k) {
+                if lt(gamma, v.abs()) {
+                    gamma = v.abs();
+                    best = r;
+                }
+            }
+            if k == nr || !self.above_tau(j, gamma) {
+                self.dead.push(j);
+                continue;
+            }
+            // K4. Interchange.
+            if best != k {
+                for col in a.chunks_exact_mut(nr) {
+                    col.swap(k, best);
+                }
+                perm.swap(k, best);
+            }
+            // K5. Multipliers.
+            let d = a[c * nr + k];
+            let eps_j = self.eps(j);
+            for x in &mut a[c * nr + k + 1..(c + 1) * nr] {
+                *x = if is_zero(*x, eps_j) { T::ZERO } else { *x / d };
+            }
+            // K6. Rank-one update of the later columns.
+            let (left, right) = a.split_at_mut((c + 1) * nr);
+            let l = &left[c * nr + k + 1..];
+            for (cc, col) in right.chunks_exact_mut(nr).enumerate() {
+                let t = col[k];
+                if is_zero(t, self.eps(cols[c + 1 + cc])) {
+                    col[k] = T::ZERO;
+                    continue;
+                }
+                for (x, &l_r) in col[k + 1..].iter_mut().zip(l) {
+                    *x -= l_r * t;
+                }
+            }
+            pivots.push(c);
+            k += 1;
+        }
+        // K7. Record the steps in the order of the pivots.
+        let mut lcol = core::mem::take(&mut self.lcol);
+        let mut urow = core::mem::take(&mut self.urow);
+        for (k, &c) in pivots.iter().enumerate() {
+            lcol.clear();
+            urow.clear();
+            for r in k + 1..nr {
+                let l = a[c * nr + r];
+                debug_assert!(!lt(T::ONE, l.abs()), "(K2) |l| <= 1");
+                if !is_exact_zero(l) {
+                    lcol.push((idx32(rows[perm[r]]), l));
+                }
+            }
+            for &c2 in &pivots[k + 1..] {
+                let u = a[c2 * nr + k];
+                if !is_exact_zero(u) {
+                    urow.push((idx32(cols[c2]), u));
+                }
+            }
+            self.record_step(rows[perm[k]], cols[c], a[c * nr + k], &lcol, &urow);
+        }
+        self.markowitz_pivots += pivots.len();
+        // S is empty: every active line leaves the count lists.
+        for &j in &cols {
+            self.cols.clear(j);
+            self.col_lists.remove(j);
+        }
+        for &i in &rows {
+            self.rows.clear(i);
+            self.row_lists.remove(i);
+        }
+        self.active_nnz = 0;
+        self.lcol = lcol;
+        self.urow = urow;
+        self.d_rows = rows;
+        self.d_cols = cols;
+        self.d_perm = perm;
+        self.d_loc = loc;
+        self.d_piv = pivots;
+        self.dense = a;
     }
 
     /// Algorithm M.
@@ -2800,6 +3191,7 @@ impl<T: Real> Kernel<T> {
             let delta = -l_ic * u_pj;
             let q = lq[k];
             if q == NIL {
+                self.active_nnz += 1;
                 let (q, r) = (self.cols.len(j), self.rows.len(i as usize));
                 self.cols.push_linked(j, i, delta, r);
                 lq[k] = q;
@@ -2836,6 +3228,7 @@ impl<T: Real> Kernel<T> {
         // They leave both files in that order; `wmap` holds the
         // current position of each one still to remove and follows
         // the entry that moves into a hole (Algorithm T).
+        self.active_nnz -= cancelled.len();
         for &(q, i) in cancelled.iter() {
             self.wmap[i as usize] = q;
         }
@@ -2881,6 +3274,7 @@ impl<T: Real> Kernel<T> {
             }
         }
         debug_assert_ne!(r_p, NIL, "the pivot entry is in its column");
+        self.active_nnz -= lcol.len() + 1;
         // Column c leaves the row file through the links (Algorithm T), in
         // the order of before: the other rows first, then row p.
         self.cols.clear(c);
@@ -2940,6 +3334,7 @@ impl<T: Real> Kernel<T> {
                 remove_linked(&mut self.cols, &mut self.rows, j, q);
             }
         }
+        self.active_nnz -= urow.len();
         self.rows.clear(p);
         self.row_lists.remove(p);
 
