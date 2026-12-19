@@ -236,7 +236,7 @@
 //! *The test of L5″.* `nnz(S)` is kept as a counter (step L4′ sets it;
 //! L2's removals, L6's removals, fill and cancellations update it), so the
 //! test costs `O(1)` per round; it is compared with `δ n_r n_c` through
-//! [`crate::real::lt`]. `n_r` counts the rows still in the count lists,
+//! `crate::real::lt`. `n_r` counts the rows still in the count lists,
 //! including rows that have lost every entry (they stay unpivoted and
 //! L7 reports them with the dead columns).
 //!

@@ -40,14 +40,17 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
       - name: Test (default and no default features)
         run: |
           cargo test
           cargo test --no-default-features
+          cargo test --all-features
       - name: Docs (default and no default features)
         run: |
           cargo doc --no-deps
           cargo doc --no-deps --no-default-features
+          cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Examples

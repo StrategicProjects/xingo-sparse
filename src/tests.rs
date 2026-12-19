@@ -2864,7 +2864,11 @@ fn lu2_matrix(rng: &mut Rng, m: usize, core: usize, dens: usize, ties: bool) -> 
 /// the pass of before (`Scan::Reference`), bit for bit: the fingerprint
 /// (steps, `L`, `U` by rows and by columns in storage order, statistics)
 /// or the error.
-fn assert_lu2_same(a: &CscMatrix, opts: LuOptions, pre: Option<PreOrder>) -> Result<(), TestCaseError> {
+fn assert_lu2_same(
+    a: &CscMatrix,
+    opts: LuOptions,
+    pre: Option<PreOrder>,
+) -> Result<(), TestCaseError> {
     use crate::factor::{Scan, with_scan};
     let run = |mode: Scan| {
         with_scan(mode, || {

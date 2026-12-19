@@ -5,11 +5,14 @@ All notable changes to `xingo-sparse` are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/); before 1.0, a minor
 version may change the public API.
 
-## [0.7.0] — unreleased
+## [0.7.0] — 2026-12-19
 
 The numeric phase of `SupernodalLdl` on several threads, and a faster `Amd`
-on augmented systems with many more rows than columns. A minor release
-before 1.0: three public items change (below). On one thread every factor
+on augmented systems with many more rows than columns. Also what
+entered since 0.6.3: refactorization in place for the KKT solvers, a
+bounded scratch in the supernodal updates, and a faster pivot search and an
+optional dense tail in the LU. A minor release before 1.0: four public
+items change (below). With the default options and one thread every factor
 of 0.6.3 is unchanged bit for bit. No new `unsafe`.
 
 ### Added
@@ -20,7 +23,9 @@ of 0.6.3 is unchanged bit for bit. No new `unsafe`.
   run on that many threads. The factor is the one of a single thread, bit
   for bit, for every number of threads. Measured on the augmented systems
   of an interior-point method (time of the whole method, 1 → 8 threads):
-  pds-20 46.0 → 23.1 s, dfl001 7.9 → 3.9 s, pds-10 6.0 → 4.5 s.
+  pds-20 46.1 → 21.3 s, dfl001 7.6 → 3.7 s, pds-10 6.0 → 4.0 s (Apple M2
+  Pro). Each thread keeps one scratch for the whole factorization, and the
+  scratch of all of them together is the one of a single thread.
 - `SupernodalOptions::threads` (`1` by default, `0`: one per CPU; ignored
   without the feature).
 - `Amd`, step A2′: when `Σ dᵢ²` over the nodes is at least `2³²` and at
@@ -29,11 +34,29 @@ of 0.6.3 is unchanged bit for bit. No new `unsafe`.
   Algorithm Q runs on the rest. Every other pattern is ordered as before.
   On the augmented system of neos-3402454-bohle (5.8 million nodes) the
   ordering goes from 111 s to 5 s with the same predicted factor.
+- `KktSolver::refactorize` (provided method): factorizes into the storage
+  of a factor of the same symbolic phase. `SupernodalLdl` reuses the
+  blocks, `Δ`, the work vector and the scratch; the default implementation
+  calls `factorize` and replaces the factor.
+- `LuOptions::dense_tail_density` and `dense_tail_min_order`: when the
+  active submatrix of the bump reaches that density with at least that
+  order left, the rest is eliminated in a dense array with partial
+  pivoting. Off by default (`dense_tail_density = ∞`).
+
+### Changed
+
+- `SupernodalLdl`: the update of a supernode by a descendant is done by
+  panels, with a scratch of at most `2²⁰` scalars per operand instead of
+  one of the size of the update. Same bits.
+- `Lu`: the largest entry of each column is cached in the Markowitz search
+  and the `U` row is gathered before the removals of the elimination step.
+  Same pivots and same factors, bit for bit.
 
 ### Changed (breaking)
 
-- `SupernodalOptions` has the new public field `threads`: a struct literal
-  without `..SupernodalOptions::default()` no longer compiles.
+- `SupernodalOptions` has the new public field `threads` and `LuOptions`
+  the new public fields `dense_tail_density` and `dense_tail_min_order`: a
+  struct literal without `..Default::default()` no longer compiles.
 - `Real` requires `Send + Sync` and `DenseKernel` requires `Sync` (every
   type of this crate, `f32`, `f64` and the double-double of `xingo-extprec`
   satisfy them).
@@ -674,6 +697,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.7.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.0
 [0.6.3]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.3
 [0.6.2]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.2
 [0.6.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.1

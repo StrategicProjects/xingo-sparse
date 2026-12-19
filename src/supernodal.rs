@@ -1608,8 +1608,7 @@ fn update_on_threads<T: Real, K: DenseKernel<T>>(
                     gather_col(ld, k, ncd + a + j0, nrd, dst);
                 }
                 fit(bb, wj, wk);
-                for k in k0..k1 {
-                    let dk = dd[k];
+                for (k, &dk) in dd.iter().enumerate().take(k1).skip(k0) {
                     for (x, &l) in bb.data[(k - k0) * wj..(k - k0 + 1) * wj]
                         .iter_mut()
                         .zip(&ld.data[k * nrd + ncd + a + j0..k * nrd + ncd + a + j1])
@@ -1685,8 +1684,7 @@ fn update_kernel<T: Real, K: DenseKernel<T>>(
             }
             let bb = &mut ws.b;
             fit(bb, wj, wk);
-            for k in k0..k1 {
-                let dk = dd[k];
+            for (k, &dk) in dd.iter().enumerate().take(k1).skip(k0) {
                 for (x, &l) in bb.data[(k - k0) * wj..(k - k0 + 1) * wj]
                     .iter_mut()
                     .zip(&ld.data[k * nrd + ncd + a + j0..k * nrd + ncd + a + j1])

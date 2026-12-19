@@ -158,6 +158,18 @@ The three programs in [`examples/`](examples/) run these end to end
   baseline, and the feature changes no code). New in 0.6.1: on the Xeon
   of "Known limitations" the factorization takes 0.76× the time of 0.6.0
   with it and 0.96× without it (geometric means).
+* `parallel` (off by default; new in 0.7.0) — brings in
+  [rayon](https://crates.io/crates/rayon) 1.11 (pure Rust, MIT or
+  Apache-2.0). With `SupernodalOptions::threads` above 1, the numeric phase
+  of `SupernodalLdl` runs the column panels of its updates on that many
+  threads. The factor is the one of a single thread, bit for bit, for every
+  number of threads: a panel is the work of one thread and does the same
+  arithmetic as before. On the augmented systems of an interior-point
+  method almost all the work is in one dense supernode at the root, so
+  this is where the threads go (pds-20, whole method, Apple M2 Pro: 46.1 s
+  on one thread, 21.3 s on eight); the subtrees of the elimination tree
+  were measured too and gave nothing. The `LBLᵀ` path, the LU and the
+  solves stay sequential. Without the feature `threads` is ignored.
 * Without both (`default-features = false`) the crate has no dependency at
   all: the containers, the LU with its updates and solves, the orderings,
   the scaling, the `KktSolver` trait with its regularization and
