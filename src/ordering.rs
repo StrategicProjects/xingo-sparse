@@ -61,10 +61,34 @@
 //!     node of degree `> δ` is excluded: ordering it in the middle would
 //!     cost as much as it fills, and its presence would spoil every
 //!     degree it touches.
+//! A2′. [Multiple elimination.] Only when `Σ_i d_i²` over the other nodes
+//!     (`d_i` the degree) is at least `PRE_WORK`. That sum measures the
+//!     scans of Algorithm Q when nodes of large degree have neighbours of
+//!     small degree that are pivots one at a time: every such pivot scans
+//!     the whole list of each large neighbour (Chapter 5.11,
+//!     "Complexity"). It is the shape of the augmented system of a linear
+//!     program with many more rows than columns: on neos-3402454-bohle of
+//!     MIPLIB 2017 (5.8 million nodes, columns of up to 9 934 rows)
+//!     Algorithm Q alone takes 111 s. Then, as in the multiple minimum
+//!     degree of Liu (1985), two sets of nodes are eliminated before any
+//!     degree is updated:
+//!     (a) every node of degree 1 whose neighbour is not one of them
+//!         already (in increasing index): it fills nothing;
+//!     (b) in the graph left, the nodes of degree at most `PRE_DEGREE`
+//!         taken in increasing degree (ties: increasing index), each
+//!         unless a neighbour was taken before — an independent set, so
+//!         its nodes fill the same in any order. Node `v` of the set
+//!         leaves the element `L_v` = its neighbours.
+//!     This is kept only if the nodes left are at most `1 / PRE_REST` of
+//!     the nodes: otherwise the greedy choice of Algorithm Q matters and
+//!     is not replaced (measured: with a third of the nodes left the fill
+//!     went from −49 % to +375 % on five models). The order is (a), (b),
+//!     then A3 on the rest.
 //! A3. [Order.] Algorithm Q with `A_i = G`'s adjacency, no initial
-//!     elements, the bound `min(d̄_i, δ_i)`, AMD's conventions (largest
-//!     index first among equal degrees, the postorder Q8 as output);
-//!     aggressive absorption as asked (default on).
+//!     elements (after A2′: the edges among the nodes left and the
+//!     elements of (b)), the bound `min(d̄_i, δ_i)`, AMD's conventions
+//!     (largest index first among equal degrees, the postorder Q8 as
+//!     output); aggressive absorption as asked (default on).
 //! A4. Append the excluded nodes. Return the [`Perm`] (`fwd` = pivot order).
 //!
 //! ## Algorithm C (COLAMD)
@@ -300,8 +324,123 @@ impl Ordering for Natural {
     }
 }
 
+/// Step A2′: `Σ d_i²` from which the multiple elimination is tried. A size
+/// of work, not a numerical threshold (as the two constants below).
+const PRE_WORK: u64 = 1 << 32;
+/// Step A2′ (b): the largest degree of a node of the independent set.
+const PRE_DEGREE: usize = 16;
+/// Step A2′: the multiple elimination is kept when at most one node in
+/// `PRE_REST` is left.
+const PRE_REST: usize = 16;
+
+/// The outcome of step A2′: the nodes eliminated, in order, and the
+/// quotient graph of the rest.
+struct Prelude {
+    first: Vec<u32>,
+    adj_ptr: Vec<usize>,
+    adj_idx: Vec<u32>,
+    elem_ptr: Vec<usize>,
+    elem_idx: Vec<u32>,
+    /// The nodes Algorithm Q does not order: `first` and the dense ones.
+    excluded: Vec<bool>,
+}
+
+/// Step A2′ on the graph `adj` without the nodes `excluded`; `None` when
+/// the rule does not take it.
+fn prelude(adj_ptr: &[usize], adj_idx: &[u32], excluded: &[bool], work: u64) -> Option<Prelude> {
+    let n = excluded.len();
+    let nb = |i: usize| &adj_idx[adj_ptr[i]..adj_ptr[i + 1]];
+    let active = excluded.iter().filter(|&&e| !e).count();
+    let sum = (0..n).filter(|&i| !excluded[i]).fold(0_u64, |s, i| {
+        let d = nb(i).len() as u64;
+        s.saturating_add(d.saturating_mul(d))
+    });
+    if sum < work {
+        return None;
+    }
+    // (a)
+    let mut gone = vec![false; n];
+    let mut first = Vec::new();
+    for v in 0..n {
+        if !excluded[v] && nb(v).len() == 1 && !gone[nb(v)[0] as usize] {
+            gone[v] = true;
+            first.push(idx32(v));
+        }
+    }
+    // (b)
+    let live = |j: u32| !gone[j as usize] && !excluded[j as usize];
+    let degree = |i: usize| nb(i).iter().filter(|&&j| live(j)).count();
+    let mut low: Vec<(usize, u32)> = (0..n)
+        .filter(|&i| !gone[i] && !excluded[i])
+        .map(|i| (degree(i), idx32(i)))
+        .filter(|&(d, _)| d <= PRE_DEGREE)
+        .collect();
+    low.sort_unstable();
+    let mut taken = vec![false; n];
+    let mut blocked = vec![false; n];
+    let mut elem_ptr = vec![0];
+    let mut elem_idx = Vec::new();
+    for &(_, v) in &low {
+        if blocked[v as usize] {
+            continue;
+        }
+        taken[v as usize] = true;
+        first.push(v);
+        for &j in nb(v as usize) {
+            if live(j) {
+                blocked[j as usize] = true;
+                elem_idx.push(j);
+            }
+        }
+        elem_ptr.push(elem_idx.len());
+    }
+    if (active - first.len()).saturating_mul(PRE_REST) > active {
+        return None;
+    }
+    let mut out = excluded.to_vec();
+    let mut a_ptr = Vec::with_capacity(n + 1);
+    let mut a_idx = Vec::new();
+    a_ptr.push(0);
+    for i in 0..n {
+        if gone[i] || taken[i] {
+            out[i] = true;
+        } else {
+            a_idx.extend(
+                nb(i)
+                    .iter()
+                    .copied()
+                    .filter(|&j| !gone[j as usize] && !taken[j as usize]),
+            );
+        }
+        a_ptr.push(a_idx.len());
+    }
+    Some(Prelude {
+        first,
+        adj_ptr: a_ptr,
+        adj_idx: a_idx,
+        elem_ptr,
+        elem_idx,
+        excluded: out,
+    })
+}
+
 impl Ordering for Amd {
     fn order(&self, pattern: &Pattern, target: OrderingTarget) -> Result<Perm, SparseError> {
+        self.order_above(pattern, target, PRE_WORK)
+    }
+    fn name(&self) -> &'static str {
+        "amd"
+    }
+}
+
+impl Amd {
+    /// Algorithm A with step A2′ tried from `Σ d_i² ≥ work`.
+    fn order_above(
+        self,
+        pattern: &Pattern,
+        target: OrderingTarget,
+        work: u64,
+    ) -> Result<Perm, SparseError> {
         pattern.check_invariants()?;
         // A1.
         let (adj_ptr, adj_idx) = match target {
@@ -317,6 +456,22 @@ impl Ordering for Amd {
         let excluded: Vec<bool> = (0..n)
             .map(|i| adj_ptr[i + 1] - adj_ptr[i] > delta)
             .collect();
+        // A2′.
+        if let Some(pre) = prelude(&adj_ptr, &adj_idx, &excluded, work) {
+            let mut fwd = pre.first;
+            fwd.extend(qgraph::order(Input {
+                n,
+                adj_ptr: pre.adj_ptr,
+                adj_idx: pre.adj_idx,
+                elem_ptr: pre.elem_ptr,
+                elem_idx: pre.elem_idx,
+                excluded: pre.excluded,
+                aggressive: self.aggressive,
+                previous_degree: true,
+                column_order: false,
+            }));
+            return Ok(finish(n, fwd, &[excluded.as_slice()]));
+        }
         // A3.
         let (elem_ptr, elem_idx) = no_lists(0);
         let fwd = qgraph::order(Input {
@@ -332,9 +487,6 @@ impl Ordering for Amd {
         });
         // A4.
         Ok(finish(n, fwd, &[excluded.as_slice()]))
-    }
-    fn name(&self) -> &'static str {
-        "amd"
     }
 }
 
@@ -946,6 +1098,118 @@ mod tests {
                 let f = fill(&s, &o.order(&s, OrderingTarget::Symmetric).unwrap());
                 prop_assert!(f <= nat, "{}: {} > natural {}", o.name(), f, nat);
             }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Step A2′.
+    // -----------------------------------------------------------------
+
+    /// The augmented system of a tall linear program: `c` columns, `m`
+    /// rows of three columns each, one slack per row. Nodes: the columns,
+    /// then the rows, then the slacks.
+    fn tall(c: usize, m: usize) -> Pattern {
+        let mut e = Vec::new();
+        let mut x = 0x9e37_79b9_u64;
+        for r in 0..m {
+            for _ in 0..3 {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                e.push(((x >> 33) as usize % c, c + r));
+            }
+            e.push((c + r, c + m + r));
+        }
+        let id: Vec<u32> = (0..c + 2 * m).map(idx32).collect();
+        graph(c + 2 * m, &e, &id)
+    }
+
+    /// Step A2′ on the shape it is for: the slacks, then the rows (an
+    /// independent set), and Algorithm Q on the columns alone — with the
+    /// fill of Algorithm Q on everything.
+    #[test]
+    fn a2_prime_on_a_tall_augmented_system() {
+        let (c, m) = (12, 400);
+        let s = tall(c, m);
+        let amd = Amd::default();
+        let (adj_ptr, adj_idx) = sym_adjacency(&s);
+        let none = vec![false; c + 2 * m];
+        // Below the work: not tried.
+        assert!(prelude(&adj_ptr, &adj_idx, &none, u64::MAX).is_none());
+        let pre = prelude(&adj_ptr, &adj_idx, &none, 0).expect("a twelfth is left");
+        assert_eq!(pre.first.len(), 2 * m);
+        assert!(pre.first[..m].iter().all(|&v| v as usize >= c + m));
+        assert!(
+            pre.first[m..]
+                .iter()
+                .all(|&v| (c..c + m).contains(&(v as usize)))
+        );
+        assert_eq!(pre.elem_ptr.len(), m + 1);
+        assert_eq!(pre.adj_idx.len(), 0);
+        let with = amd.order_above(&s, OrderingTarget::Symmetric, 0).unwrap();
+        let without = amd
+            .order_above(&s, OrderingTarget::Symmetric, u64::MAX)
+            .unwrap();
+        assert_eq!(with.check_invariants(), Ok(()));
+        assert_eq!(fill(&s, &with), fill(&s, &without));
+        // The public entry is the rule: this graph is far below `PRE_WORK`.
+        assert_eq!(amd.order(&s, OrderingTarget::Symmetric).unwrap(), without);
+    }
+
+    /// Step A2′ is not kept when much of the graph is left: on a grid
+    /// (degree 4, an independent set of half the nodes) the order is that
+    /// of Algorithm Q alone.
+    #[test]
+    fn a2_prime_is_not_kept_when_much_is_left() {
+        let k = 12;
+        let id: Vec<u32> = (0..k * k).map(idx32).collect();
+        let s = graph(k * k, &grid_edges(k), &id);
+        let (adj_ptr, adj_idx) = sym_adjacency(&s);
+        assert!(prelude(&adj_ptr, &adj_idx, &vec![false; k * k], 0).is_none());
+        let amd = Amd::default();
+        assert_eq!(
+            amd.order_above(&s, OrderingTarget::Symmetric, 0).unwrap(),
+            amd.order(&s, OrderingTarget::Symmetric).unwrap()
+        );
+    }
+
+    proptest! {
+        /// Step A2′ forced on stars of stars (hubs, each with many nodes
+        /// of small degree around, some with leaves, a few edges among the
+        /// hubs): a permutation, with every invariant of Algorithm Q
+        /// checked on the way, and a fill within twice that of Algorithm
+        /// Q alone.
+        #[test]
+        fn a2_prime_orders_every_node(
+            hubs in 2_usize..6,
+            spokes in proptest::collection::vec((0_usize..6, 0_usize..6, 0_usize..6, any::<bool>()), 100..160),
+            links in proptest::collection::vec((0_usize..6, 0_usize..6), 0..4),
+            dense in any::<bool>(),
+        ) {
+            let m = spokes.len();
+            let leaves = spokes.iter().filter(|s| s.3).count();
+            let n = hubs + m + leaves;
+            let mut e = Vec::new();
+            let mut leaf = hubs + m;
+            for (r, &(a, b, c, l)) in spokes.iter().enumerate() {
+                for h in [a, b, c] {
+                    e.push((h % hubs, hubs + r));
+                }
+                if l {
+                    e.push((hubs + r, leaf));
+                    leaf += 1;
+                }
+            }
+            for &(a, b) in &links {
+                if a % hubs != b % hubs {
+                    e.push((a % hubs, b % hubs));
+                }
+            }
+            let id: Vec<u32> = (0..n).map(idx32).collect();
+            let s = graph(n, &e, &id);
+            let amd = Amd { dense: dense.then_some(0.5), ..Amd::default() };
+            let with = amd.order_above(&s, OrderingTarget::Symmetric, 0).unwrap();
+            let without = amd.order_above(&s, OrderingTarget::Symmetric, u64::MAX).unwrap();
+            prop_assert_eq!(with.check_invariants(), Ok(()));
+            prop_assert!(fill(&s, &with) <= 2 * fill(&s, &without));
         }
     }
 }
