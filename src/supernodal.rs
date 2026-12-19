@@ -187,6 +187,18 @@
 //! With `R_d[a..b)` the rows of `d` inside the columns of `s`, `n_m = b − a`,
 //! `n_r = |R_d| − a` (the rows of `d` from `a` on: they lie in `s`'s
 //! columns or in `R_s`, by A6):
+//! U0. [Panels.] The three steps below run on a panel of the columns
+//!     `[j₀, j₁)` of the update (rows `j₀..n_r`: the rows above belong to
+//!     the strict upper triangle, never scattered) and, inside it, on a
+//!     panel `[k₀, k₁)` of the columns of `d`, `C` accumulating over the
+//!     `k` panels. Both widths are `max(PANEL, UPDATE_SCRATCH / (n_r −
+//!     j₀))`: the gathered `A` and `C` hold at most `UPDATE_SCRATCH = 2²⁰`
+//!     scalars each (or [`PANEL`] columns), where the whole operands are
+//!     of the size of the blocks of `d` and `s` — measured on ns1116954,
+//!     424 MB of scratch beside a factor of 495 MB. Small operands are one
+//!     panel, as before. Each entry of `C` still subtracts its products
+//!     in increasing `k`, so the panels change no bit with a kernel that
+//!     sums in that order (`NaiveDense`).
 //! U1. `A ← L_d[a.., :]` (`n_r × ncols(d)`), `B ← L_d[a..b, :] Δ_d`
 //!     (`n_m × ncols(d)`, the columns scaled by `d_k`), gathered into
 //!     scratch blocks (the rows of a column-major block are strided, and a
@@ -641,6 +653,11 @@ const NONE: u32 = u32::MAX;
 /// Panel width of Algorithm D (a blocking size for the dense kernels, not
 /// a numerical threshold).
 pub const PANEL: usize = 32;
+
+/// Step U0: the scalars one gathered operand of Algorithm U may hold
+/// before the update is done by panels (8 MB of `f64`; a blocking size,
+/// not a numerical threshold).
+const UPDATE_SCRATCH: usize = 1 << 20;
 
 /// Step A5: the largest fraction of explicit zeros a relaxed supernode of
 /// at most the given number of columns may hold, in per mille — CHOLMOD's
@@ -1377,40 +1394,60 @@ fn update_kernel<T: Real, K: DenseKernel<T>>(
     loc: &[u32],
     ws: &mut Scratch<T>,
     kernel: &K,
+    cap: usize,
 ) {
     let (nrd, ncd) = (ld.rows, ld.cols);
     let e = nrd - ncd;
     let (nm, nr) = (b - a, e - a);
-    // U1.
-    let ab = &mut ws.a;
-    fit(ab, nr, ncd);
-    for k in 0..ncd {
-        gather_col(ld, k, ncd + a, nrd, &mut ab.data[k * nr..(k + 1) * nr]);
-    }
-    let bb = &mut ws.b;
-    fit(bb, nm, ncd);
-    for (k, &dk) in dd.iter().enumerate() {
-        for (x, &l) in bb.data[k * nm..(k + 1) * nm]
-            .iter_mut()
-            .zip(&ld.data[k * nrd + ncd + a..k * nrd + ncd + b])
-        {
-            *x = l * dk;
-        }
-    }
-    // U2.
-    let cb = &mut ws.c;
-    fit(cb, nr, nm);
-    cb.data.fill(T::ZERO);
-    kernel.gemm_sub(ab, bb, cb);
-    // U3.
     let nrs = ls.rows;
-    for j in 0..nm {
-        let cj = pat_d[a + j] as usize - s0;
-        let col = &cb.data[j * nr..(j + 1) * nr];
-        let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
-        for i in j..nr {
-            dst[loc[pat_d[a + i] as usize] as usize] += col[i];
+    // U0: the panels. One of each when the operands are small.
+    let mut j0 = 0;
+    while j0 < nm {
+        let rows = nr - j0;
+        let width = (cap / rows).max(PANEL);
+        let j1 = (j0 + width).min(nm);
+        let wj = j1 - j0;
+        // U2 (first half): `C ← 0`.
+        let cb = &mut ws.c;
+        fit(cb, rows, wj);
+        cb.data.fill(T::ZERO);
+        let mut k0 = 0;
+        while k0 < ncd {
+            let k1 = (k0 + width).min(ncd);
+            let wk = k1 - k0;
+            // U1.
+            let ab = &mut ws.a;
+            fit(ab, rows, wk);
+            for k in k0..k1 {
+                let dst = &mut ab.data[(k - k0) * rows..(k - k0 + 1) * rows];
+                gather_col(ld, k, ncd + a + j0, nrd, dst);
+            }
+            let bb = &mut ws.b;
+            fit(bb, wj, wk);
+            for k in k0..k1 {
+                let dk = dd[k];
+                for (x, &l) in bb.data[(k - k0) * wj..(k - k0 + 1) * wj]
+                    .iter_mut()
+                    .zip(&ld.data[k * nrd + ncd + a + j0..k * nrd + ncd + a + j1])
+                {
+                    *x = l * dk;
+                }
+            }
+            // U2.
+            kernel.gemm_sub(ab, bb, &mut ws.c);
+            k0 = k1;
         }
+        // U3.
+        let cb = &ws.c;
+        for j in j0..j1 {
+            let cj = pat_d[a + j] as usize - s0;
+            let col = &cb.data[(j - j0) * rows..(j - j0 + 1) * rows];
+            let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
+            for i in j..nr {
+                dst[loc[pat_d[a + i] as usize] as usize] += col[i - j0];
+            }
+        }
+        j0 = j1;
     }
 }
 
@@ -2276,7 +2313,19 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                 let (d0, d1) = st.cols(d);
                 let (ld, dd, pat_d) = (&head[d], &dhead[d0..d1], st.pattern(d));
                 if kernel_path && d1 - d0 >= min_cols {
-                    update_kernel(ld, dd, pat_d, a, b, ls, s0, &loc, &mut ws, &self.kernel);
+                    update_kernel(
+                        ld,
+                        dd,
+                        pat_d,
+                        a,
+                        b,
+                        ls,
+                        s0,
+                        &loc,
+                        &mut ws,
+                        &self.kernel,
+                        UPDATE_SCRATCH,
+                    );
                 } else {
                     update_scalar(ld, dd, pat_d, a, b, ls, s0, &loc);
                 }
@@ -3345,6 +3394,84 @@ mod tests {
                 assert_eq!(Some(i), KktForm::NormalEquations.expected_inertia(12));
                 assert!(le(res, 1e-10, 0.0), "normal seed {seed} {opts:?}: {res}");
             }
+        }
+    }
+
+    /// Step U0: the update by panels returns the bits of the update in
+    /// one piece, on a descendant of 70 columns that touches 50 columns of
+    /// its ancestor (three panels of the columns of the update, three of
+    /// the columns of the descendant), and the scratch stays within the
+    /// panels.
+    #[test]
+    fn the_update_by_panels_returns_the_bits_of_the_whole_one() {
+        let (ncd, e, a, b) = (70_usize, 90_usize, 10_usize, 60_usize);
+        let nrd = ncd + e;
+        let mut r = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            f64::from(u32::try_from(r >> 40).expect("24 bits")) / f64::from(1_u32 << 24) - 0.5
+        };
+        let mut ld = DenseBlock::zeros(nrd, ncd);
+        for x in &mut ld.data {
+            *x = next();
+        }
+        let dd: Vec<f64> = (0..ncd).map(|_| 1.0 + next()).collect();
+        // The rows of `d`: 10 before the ancestor, 50 in its columns
+        // (every other one of its 100), 30 in its pattern.
+        let s0 = 1000_usize;
+        let pat_d: Vec<u32> = (0..10)
+            .map(|i| 900 + i)
+            .chain((0..50).map(|i| 1000 + 2 * i))
+            .chain((0..30).map(|i| 2000 + 3 * i))
+            .map(|v| u32::try_from(v).unwrap())
+            .collect();
+        let (ncs, nps) = (100_usize, 40_usize);
+        let mut loc = vec![NONE; 3000];
+        for c in 0..ncs {
+            loc[s0 + c] = idx32(c);
+        }
+        // The ancestor's pattern holds the 30 rows of `d` and 10 more.
+        for (q, row) in (0..30).map(|i| 2000 + 3 * i).chain(2500..2510).enumerate() {
+            loc[row] = idx32(ncs + q);
+        }
+        let run = |cap: usize| {
+            let mut ls = DenseBlock::zeros(ncs + nps, ncs);
+            let mut ws = Scratch::new();
+            update_kernel(
+                &ld,
+                &dd,
+                &pat_d,
+                a,
+                b,
+                &mut ls,
+                s0,
+                &loc,
+                &mut ws,
+                &NaiveDense,
+                cap,
+            );
+            (ls, ws.a.data.capacity().max(ws.c.data.capacity()))
+        };
+        let (whole, big) = run(usize::MAX);
+        let (panels, small) = run(1);
+        assert!(whole.data.iter().any(|x| *x != 0.0));
+        assert!(
+            whole
+                .data
+                .iter()
+                .zip(&panels.data)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "the panels changed a bit"
+        );
+        // One piece: 80 rows by 70 columns; panels: 80 rows by PANEL.
+        assert!(big >= 80 * 70 && small <= 80 * PANEL, "{big} {small}");
+        // And against the plain loops, to rounding.
+        let mut ls = DenseBlock::zeros(ncs + nps, ncs);
+        update_scalar(&ld, &dd, &pat_d, a, b, &mut ls, s0, &loc);
+        for (x, y) in whole.data.iter().zip(&ls.data) {
+            assert!(approx_eq(*x, *y, 1e-12), "{x} {y}");
         }
     }
 
