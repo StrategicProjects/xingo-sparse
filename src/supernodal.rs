@@ -199,6 +199,13 @@
 //!     panel, as before. Each entry of `C` still subtracts its products
 //!     in increasing `k`, so the panels change no bit with a kernel that
 //!     sums in that order (`NaiveDense`).
+//!     *Threads* (feature `parallel`, [`SupernodalOptions::threads`] `T >
+//!     1`). The `j` panels are independent — each one computes its `C`
+//!     and scatters it into its own columns of `s` — so, when `n_m ≥ 2
+//!     PANEL` and `n_m n_r ncols(d) ≥ PAR_UPDATE`, they are made
+//!     `⌈n_m / 2T⌉` columns wide (at least [`PANEL`]) and run on the `T`
+//!     threads, each with its own scratch; the `k` panels keep their
+//!     width. By the paragraph above no bit changes.
 //! U1. `A ← L_d[a.., :]` (`n_r × ncols(d)`), `B ← L_d[a..b, :] Δ_d`
 //!     (`n_m × ncols(d)`, the columns scaled by `d_k`), gathered into
 //!     scratch blocks (the rows of a column-major block are strided, and a
@@ -234,6 +241,14 @@
 //!     panel at a time (the strict upper triangle of each `w × w` diagonal
 //!     tile is computed and discarded: `w² ncols` wasted flops per panel
 //!     against `n_r w ncols` useful ones).
+//!     *Threads.* The panels of one trailing update read the columns of
+//!     the tile and write their own: when `(n_c − q)(n_r − q) w ≥
+//!     PAR_TRAILING` they run on the `T` threads, the same computation
+//!     panel by panel. This is where the threads pay: on the augmented
+//!     systems of the barrier one dense supernode at the root holds over
+//!     90 % of the work (measured: pds-10, dfl001, pilot87), so the
+//!     subtrees of the elimination tree, the other source of parallelism,
+//!     have nothing to share (measured too: no gain).
 //! For `n_c ≤ PANEL` there is one tile and no trailing update: the whole
 //! supernode is D1 on its diagonal block and D2 for its pattern rows. The
 //! simplicial path runs D1 with `q = n_r` on all the rows and `n_c`
@@ -707,6 +722,11 @@ pub struct SupernodalOptions {
     /// growth that turns the pivots below into rounding noise and leaves
     /// the merely small pivots of a barrier method alone).
     pub pivot_threshold: f64,
+    /// Threads of the numeric phase (steps U0 and D3 of Algorithm N): `1`
+    /// (the default) is sequential, `0` one per CPU. The factor is the
+    /// same for every value, bit for bit. Ignored — sequential — without
+    /// the feature `parallel`, and on the `LBLᵀ` path.
+    pub threads: usize,
 }
 
 impl Default for SupernodalOptions {
@@ -717,6 +737,7 @@ impl Default for SupernodalOptions {
             supernodal_switch: 40.0,
             zero_pivot_tol: 1e-14,
             pivot_threshold: 1e-8,
+            threads: 1,
         }
     }
 }
@@ -1284,6 +1305,106 @@ fn scatter_col<T: Real>(a: &mut DenseBlock<T>, col: usize, r0: usize, r1: usize,
     a.data[r0 + col * a.rows..r1 + col * a.rows].copy_from_slice(src);
 }
 
+/// Step D3 on several threads from this many multiply-adds of a trailing
+/// update on. A size of work, not a numerical threshold (as the next one).
+#[cfg(feature = "parallel")]
+const PAR_TRAILING: usize = 1 << 20;
+/// Step U0 on several threads from this many multiply-adds of an update on.
+#[cfg(feature = "parallel")]
+const PAR_UPDATE: usize = 1 << 21;
+
+/// The threads of a factorization.
+#[cfg(feature = "parallel")]
+type Workers = rayon::ThreadPool;
+/// Without the feature `parallel` there are none.
+#[cfg(not(feature = "parallel"))]
+enum Workers {}
+
+/// The pool of `threads` threads (`0`: one per CPU), shared by every
+/// factorization of the process that asks for as many; `None` for one
+/// thread, and when the pool cannot be built (the sequential code runs:
+/// the same factor).
+#[cfg(feature = "parallel")]
+fn workers(threads: usize) -> Option<Arc<Workers>> {
+    static POOLS: Mutex<Vec<(usize, Arc<Workers>)>> = Mutex::new(Vec::new());
+    let p = if threads == 0 {
+        std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+    } else {
+        threads
+    };
+    if p <= 1 {
+        return None;
+    }
+    let mut pools = POOLS.lock().ok()?;
+    if let Some((_, pool)) = pools.iter().find(|(q, _)| *q == p) {
+        return Some(Arc::clone(pool));
+    }
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(p)
+            .thread_name(|i| format!("xingo-sparse-{i}"))
+            .build()
+            .ok()?,
+    );
+    pools.push((p, Arc::clone(&pool)));
+    Some(pool)
+}
+
+#[cfg(not(feature = "parallel"))]
+fn workers(_threads: usize) -> Option<Arc<Workers>> {
+    None
+}
+
+/// Step D3 on the threads of `pool`: the trailing update of the tile
+/// `[p, q)` of the block `a`, with `wblk = L₂₁ Δ₁` (rows `q..`), one panel
+/// of [`PANEL`] columns a task. A panel reads the columns of the tile and
+/// writes its own.
+#[cfg(feature = "parallel")]
+fn trailing_on_threads<T: Real, K: DenseKernel<T>>(
+    pool: &Workers,
+    a: &mut DenseBlock<T>,
+    p: usize,
+    q: usize,
+    wblk: &DenseBlock<T>,
+    kernel: &K,
+) {
+    use rayon::prelude::*;
+    let nr = a.rows;
+    let (w, m) = (q - p, nr - q);
+    let (tile, trailing) = a.data.split_at_mut(q * nr);
+    let tile = &*tile;
+    pool.install(|| {
+        trailing
+            .par_chunks_mut(PANEL * nr)
+            .enumerate()
+            .for_each(|(k, chunk)| {
+                let c0 = q + k * PANEL;
+                let wc = chunk.len() / nr;
+                let c1 = c0 + wc;
+                let rows = nr - c0;
+                // A ← W[c0 − q.., :], B ← L₂₁[c0 − q..c1 − q, :], C ← A[c0.., c0..c1].
+                let mut ablk = DenseBlock::zeros(rows, w);
+                let mut bblk = DenseBlock::zeros(wc, w);
+                for j in 0..w {
+                    ablk.data[j * rows..(j + 1) * rows]
+                        .copy_from_slice(&wblk.data[(c0 - q) + j * m..(j + 1) * m]);
+                    bblk.data[j * wc..(j + 1) * wc]
+                        .copy_from_slice(&tile[c0 + (p + j) * nr..c1 + (p + j) * nr]);
+                }
+                let mut cblk = DenseBlock::zeros(rows, wc);
+                for j in 0..wc {
+                    cblk.data[j * rows..(j + 1) * rows]
+                        .copy_from_slice(&chunk[c0 + j * nr..(j + 1) * nr]);
+                }
+                kernel.gemm_sub(&ablk, &bblk, &mut cblk);
+                for j in 0..wc {
+                    chunk[c0 + j * nr..(j + 1) * nr]
+                        .copy_from_slice(&cblk.data[j * rows..(j + 1) * rows]);
+                }
+            });
+    });
+}
+
 /// Algorithm D on the block of one supernode (`signs`, `diag` indexed by
 /// the block's columns).
 #[allow(clippy::too_many_arguments)] // steps D1–D3 in one place
@@ -1297,8 +1418,11 @@ fn factor_block<T: Real, K: DenseKernel<T>>(
     kernel_path: bool,
     ws: &mut Scratch<T>,
     kernel: &K,
+    par: Option<&Workers>,
 ) -> Result<(), PivotError> {
     let (nr, nc) = (a.rows, a.cols);
+    #[cfg(not(feature = "parallel"))]
+    let _ = par;
     if !kernel_path {
         return ldl_scalar(a, 0, nc, nr, signs, tau, beta, diag, bumped);
     }
@@ -1344,6 +1468,12 @@ fn factor_block<T: Real, K: DenseKernel<T>>(
                     }
                 }
                 let mut c0 = q;
+                // D3 on the threads: the panels write their own columns.
+                #[cfg(feature = "parallel")]
+                if let Some(pool) = par.filter(|_| (nc - q) * (nr - q) * w >= PAR_TRAILING) {
+                    trailing_on_threads(pool, a, p, q, &*wblk, kernel);
+                    c0 = nc;
+                }
                 while c0 < nc {
                     let c1 = (c0 + PANEL).min(nc);
                     let wc = c1 - c0;
@@ -1380,6 +1510,85 @@ fn factor_block<T: Real, K: DenseKernel<T>>(
     Ok(())
 }
 
+/// Step U0 on the threads of `pool`: Algorithm U with the `j` panels
+/// `⌈n_m / 2T⌉` columns wide, one a task with its own scratch.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)] // the operands of Algorithm U
+fn update_on_threads<T: Real, K: DenseKernel<T>>(
+    pool: &Workers,
+    ld: &DenseBlock<T>,
+    dd: &[T],
+    pat_d: &[u32],
+    a: usize,
+    b: usize,
+    ls: &mut DenseBlock<T>,
+    s0: usize,
+    loc: &[u32],
+    kernel: &K,
+    cap: usize,
+) {
+    use rayon::prelude::*;
+    let (nrd, ncd) = (ld.rows, ld.cols);
+    let (nm, nr) = (b - a, nrd - ncd - a);
+    let nrs = ls.rows;
+    let wide = nm.div_ceil(2 * pool.current_num_threads()).max(PANEL);
+    // The columns of `s` of each panel, split off in order (`R_d` is
+    // increasing).
+    let mut parts = Vec::with_capacity(nm.div_ceil(wide));
+    let mut rest = &mut ls.data[..];
+    let mut at = 0;
+    let mut j0 = 0;
+    while j0 < nm {
+        let j1 = (j0 + wide).min(nm);
+        let lo = pat_d[a + j0] as usize - s0;
+        let hi = pat_d[a + j1 - 1] as usize - s0 + 1;
+        let (_, tail) = rest.split_at_mut((lo - at) * nrs);
+        let (mine, tail) = tail.split_at_mut((hi - lo) * nrs);
+        parts.push((j0, j1, lo, mine));
+        rest = tail;
+        at = hi;
+        j0 = j1;
+    }
+    pool.install(|| {
+        parts.into_par_iter().for_each(|(j0, j1, lo, out)| {
+            let rows = nr - j0;
+            let width = (cap / rows).max(PANEL);
+            let wj = j1 - j0;
+            let mut cb = DenseBlock::zeros(rows, wj);
+            let mut k0 = 0;
+            while k0 < ncd {
+                let k1 = (k0 + width).min(ncd);
+                let wk = k1 - k0;
+                let mut ab = DenseBlock::zeros(rows, wk);
+                for k in k0..k1 {
+                    let dst = &mut ab.data[(k - k0) * rows..(k - k0 + 1) * rows];
+                    gather_col(ld, k, ncd + a + j0, nrd, dst);
+                }
+                let mut bb = DenseBlock::zeros(wj, wk);
+                for k in k0..k1 {
+                    let dk = dd[k];
+                    for (x, &l) in bb.data[(k - k0) * wj..(k - k0 + 1) * wj]
+                        .iter_mut()
+                        .zip(&ld.data[k * nrd + ncd + a + j0..k * nrd + ncd + a + j1])
+                    {
+                        *x = l * dk;
+                    }
+                }
+                kernel.gemm_sub(&ab, &bb, &mut cb);
+                k0 = k1;
+            }
+            for j in j0..j1 {
+                let cj = pat_d[a + j] as usize - s0 - lo;
+                let col = &cb.data[(j - j0) * rows..(j - j0 + 1) * rows];
+                let dst = &mut out[cj * nrs..(cj + 1) * nrs];
+                for i in j..nr {
+                    dst[loc[pat_d[a + i] as usize] as usize] += col[i - j0];
+                }
+            }
+        });
+    });
+}
+
 /// Algorithm U, kernel path: `L_s ← L_s − L_d[a.., :] Δ_d L_d[a..b, :]ᵀ`
 /// (lower part), `loc` mapping permuted rows to the rows of `s`'s block.
 #[allow(clippy::too_many_arguments)] // steps U1–U3
@@ -1395,11 +1604,20 @@ fn update_kernel<T: Real, K: DenseKernel<T>>(
     ws: &mut Scratch<T>,
     kernel: &K,
     cap: usize,
+    par: Option<&Workers>,
 ) {
     let (nrd, ncd) = (ld.rows, ld.cols);
     let e = nrd - ncd;
     let (nm, nr) = (b - a, e - a);
     let nrs = ls.rows;
+    #[cfg(not(feature = "parallel"))]
+    let _ = par;
+    // U0 on the threads: each `j` panel scatters into its own columns.
+    #[cfg(feature = "parallel")]
+    if let Some(pool) = par.filter(|_| nm >= 2 * PANEL && nm * nr * ncd >= PAR_UPDATE) {
+        update_on_threads(pool, ld, dd, pat_d, a, b, ls, s0, loc, kernel, cap);
+        return;
+    }
     // U0: the panels. One of each when the operands are small.
     let mut j0 = 0;
     while j0 < nm {
@@ -2292,6 +2510,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
             self.opts.min_supernode_cols
         };
         // N3.
+        let pool = workers(self.opts.threads);
         for s in 0..ns {
             let (s0, s1) = st.cols(s);
             let nc = s1 - s0;
@@ -2325,6 +2544,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                         &mut ws,
                         &self.kernel,
                         UPDATE_SCRATCH,
+                        pool.as_deref(),
                     );
                 } else {
                     update_scalar(ld, dd, pat_d, a, b, ls, s0, &loc);
@@ -2341,6 +2561,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                 kernel_path,
                 &mut ws,
                 &self.kernel,
+                pool.as_deref(),
             ) {
                 return Err(match e {
                     PivotError::Zero(c) => KktError::ZeroPivot {
@@ -3451,6 +3672,7 @@ mod tests {
                 &mut ws,
                 &NaiveDense,
                 cap,
+                None,
             );
             (ls, ws.a.data.capacity().max(ws.c.data.capacity()))
         };
@@ -3581,6 +3803,67 @@ mod tests {
                 x.iter().zip(&sols[0]).all(|(&a, &b)| approx_eq(a, b, 1e-8)),
                 "the paths disagree"
             );
+        }
+    }
+
+    /// Steps U0 and D3 on several threads: two dense blocks of 100
+    /// columns, each coupled to every column of a dense block of 300, are
+    /// three supernodes whose updates (`n_m = n_r = 300`, 100 columns) and
+    /// trailing updates (300 columns) are above `PAR_UPDATE` and
+    /// `PAR_TRAILING`. The factor is that of one thread, bit for bit, for
+    /// every number of threads.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_threads_return_the_bits_of_one() {
+        let (h, r) = (100, 300);
+        let n = 2 * h + r;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            f64::from(u32::try_from(seed % 2001).unwrap()) / 1000.0 - 1.0
+        };
+        let mut t = Vec::new();
+        for j in 0..n {
+            t.push((Row(idx32(j)), Col(idx32(j)), 400.0 + next()));
+            // Inside its own block, and (for the first two) down to the third.
+            let block_end = if j < h {
+                h
+            } else if j < 2 * h {
+                2 * h
+            } else {
+                n
+            };
+            for i in (j + 1..block_end).chain(if j < 2 * h { 2 * h..n } else { n..n }) {
+                t.push((Row(idx32(i)), Col(idx32(j)), next()));
+            }
+        }
+        let k = CscMatrix::from_triplets(n, n, &t).unwrap();
+        let opts = |threads| SupernodalOptions {
+            relax_zeros: 0,
+            supernodal_switch: 0.0,
+            threads,
+            ..SupernodalOptions::default()
+        };
+        let factor = |threads| {
+            let s = Naive::new(NaiveDense, opts(threads));
+            let sym = s
+                .analyze(&k.pattern(), KktForm::NormalEquations, &Natural)
+                .unwrap();
+            assert_eq!(sym.n_supernodes(), 3);
+            let (num, _) = s.factorize(&sym, &k, Regularization::default()).unwrap();
+            let mut x = rhs(n, 7);
+            s.solve(&num, &mut x);
+            (num.blocks, num.diag, x)
+        };
+        let one = factor(1);
+        for threads in [2, 3, 8, 0] {
+            let many = factor(threads);
+            assert_eq!(many.0, one.0, "{threads} threads");
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&many.1), bits(&one.1), "{threads} threads");
+            assert_eq!(bits(&many.2), bits(&one.2), "{threads} threads");
         }
     }
 

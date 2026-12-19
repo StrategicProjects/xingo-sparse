@@ -5,6 +5,39 @@ All notable changes to `xingo-sparse` are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/); before 1.0, a minor
 version may change the public API.
 
+## [0.7.0] — unreleased
+
+The numeric phase of `SupernodalLdl` on several threads, and a faster `Amd`
+on augmented systems with many more rows than columns. A minor release
+before 1.0: three public items change (below). On one thread every factor
+of 0.6.3 is unchanged bit for bit. No new `unsafe`.
+
+### Added
+
+- Feature `parallel` (off by default; brings `rayon`): with
+  `SupernodalOptions::threads > 1` the column panels of the updates between
+  supernodes (step U0) and of the trailing update of a supernode (step D3)
+  run on that many threads. The factor is the one of a single thread, bit
+  for bit, for every number of threads. Measured on the augmented systems
+  of an interior-point method (time of the whole method, 1 → 8 threads):
+  pds-20 46.0 → 23.1 s, dfl001 7.9 → 3.9 s, pds-10 6.0 → 4.5 s.
+- `SupernodalOptions::threads` (`1` by default, `0`: one per CPU; ignored
+  without the feature).
+- `Amd`, step A2′: when `Σ dᵢ²` over the nodes is at least `2³²` and at
+  most one node in 16 would be left, the nodes of degree 1 and an
+  independent set of nodes of degree at most 16 are eliminated before
+  Algorithm Q runs on the rest. Every other pattern is ordered as before.
+  On the augmented system of neos-3402454-bohle (5.8 million nodes) the
+  ordering goes from 111 s to 5 s with the same predicted factor.
+
+### Changed (breaking)
+
+- `SupernodalOptions` has the new public field `threads`: a struct literal
+  without `..SupernodalOptions::default()` no longer compiles.
+- `Real` requires `Send + Sync` and `DenseKernel` requires `Sync` (every
+  type of this crate, `f32`, `f64` and the double-double of `xingo-extprec`
+  satisfy them).
+
 ## [0.6.3] — 2026-12-05
 
 Faster LU factorization and solves in the simplex pattern of use. Every

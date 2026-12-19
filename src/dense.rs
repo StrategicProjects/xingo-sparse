@@ -283,7 +283,7 @@ impl<T: Real> DenseBlock<T> {
 /// The kernels a supernodal factorization needs (BLAS-3 names kept for
 /// recognizability). Square blocks are read and written in their lower
 /// triangle (invariant (D3)).
-pub trait DenseKernel<T: Real> {
+pub trait DenseKernel<T: Real>: Sync {
     /// In-place Cholesky `A = L Lᵀ` of a square block (Algorithm P).
     fn potrf(&self, a: &mut DenseBlock<T>) -> Result<(), DenseError>;
 

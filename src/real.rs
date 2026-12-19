@@ -73,6 +73,8 @@ pub trait Real:
     + SubAssign
     + MulAssign
     + Sum
+    + Send
+    + Sync
     + 'static
 {
     /// The additive identity.
