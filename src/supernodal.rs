@@ -133,6 +133,14 @@
 //!     equilibrated (K2′), plus the static shifts (K2″): `v` holds `K̃_reg`.
 //! N2. Allocate the blocks of `L` (zeros) and scatter `v` into them by the
 //!     map of A8. The pivot signs in permuted order are `σ_{fwd[k]}`.
+//! N2′. [Reuse; [`KktSolver::refactorize`].] Given an `LDLᵀ` factor of the
+//!     same symbolic phase, its blocks, `Δ` and work vector are the ones
+//!     N2 would allocate: they are zeroed and filled instead. A sequence
+//!     of factorizations then holds one factor and frees nothing —
+//!     measured in the interior-point method: with a new factor per
+//!     iteration the resident memory grew by half a factor per iteration
+//!     (the allocator does not return or reuse freed blocks at once) and
+//!     peaked at 5 to 6 times the factor.
 //! N3. For `s = 0, 1, …` (postorder: every descendant before `s`):
 //!     N3a. [Map.] `loc[s₀ + i] ← i` for the columns of `s`,
 //!          `loc[R_s[q]] ← ncols(s) + q` for its pattern rows.
@@ -939,6 +947,11 @@ pub struct NumericLdl<T: Real = f64> {
     scratch: SolveScratch<T>,
     /// `Some` for an `LBLᵀ` factor (Algorithm M).
     lblt: Option<Lblt>,
+    /// The scratch blocks of Algorithms U and D, kept for step N2′ (a
+    /// factorization grows them to the largest operands it gathers; freed
+    /// and grown again at every factorization they are memory the
+    /// allocator holds twice).
+    work: Scratch<T>,
 }
 
 /// The work vector of [`KktSolver::solve`], allocated once by the
@@ -1139,6 +1152,7 @@ fn accept_merge(
 
 /// Scratch blocks of Algorithms U and D, reused across supernodes (grown,
 /// never shrunk, inside one factorization).
+#[derive(Clone, Debug)]
 struct Scratch<T: Real> {
     a: DenseBlock<T>,
     b: DenseBlock<T>,
@@ -2163,6 +2177,198 @@ fn structural_deficiency<T: Real>(k: &CscMatrix<T>) -> Option<usize> {
     None
 }
 
+/// The storage of a factor handed to step N2′.
+struct Reuse<T: Real> {
+    blocks: Vec<DenseBlock<T>>,
+    diag: Vec<T>,
+    pivot_2x2: Vec<bool>,
+    scratch: SolveScratch<T>,
+    work: Scratch<T>,
+}
+
+impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
+    /// Algorithms N and M; with `reuse`, Algorithm N in the storage of a
+    /// factor of the same symbolic phase (step N2′).
+    #[allow(clippy::too_many_lines)] // steps N1–N6 in order, as in the chapter
+    fn factorize_reusing(
+        &self,
+        symbolic: &SymbolicLdl,
+        k: &CscMatrix<T>,
+        reg: Regularization<T>,
+        reuse: Option<Reuse<T>>,
+    ) -> Result<(NumericLdl<T>, Inertia), KktError> {
+        check_regularization(&reg)?;
+        // K0′.
+
+        check_form_regularization(symbolic.form, &reg)?;
+        // Algorithm M for the indefinite form and for the unregularized
+        // augmented system (the rule of Chapter 5.15, step N2); Algorithm N
+        // otherwise.
+        if symbolic.form == KktForm::Indefinite
+            || (matches!(symbolic.form, KktForm::Augmented { .. })
+                && !reg.is_quasi_definite()
+                && reg.pivot_tol.is_none())
+        {
+            // The old factor, if any, is freed before the new one is built.
+            drop(reuse);
+            return self.factorize_lblt(symbolic, k, &reg);
+        }
+        let st = &symbolic.shared;
+        let n = st.n;
+        let ns = st.n_supernodes();
+        // N1.
+        let (v, scale) = assemble_regularized(&symbolic.lower, symbolic.form, k, &reg)?;
+        // N2.
+        let (mut blocks, mut diag, pivot_2x2, scratch, mut ws) = match reuse {
+            Some(mut r) => {
+                // N2′.
+                for b in &mut r.blocks {
+                    b.data.fill(T::ZERO);
+                }
+                r.diag.fill(T::ZERO);
+                (r.blocks, r.diag, r.pivot_2x2, Some(r.scratch), r.work)
+            }
+            None => (
+                (0..ns)
+                    .map(|s| {
+                        let (s0, s1) = st.cols(s);
+                        DenseBlock::zeros(s1 - s0 + st.pattern(s).len(), s1 - s0)
+                    })
+                    .collect::<Vec<DenseBlock<T>>>(),
+                vec![T::ZERO; n],
+                vec![false; n],
+                None,
+                Scratch::new(),
+            ),
+        };
+        for (p, &x) in v.iter().enumerate() {
+            blocks[symbolic.sc_super[p] as usize].data[symbolic.sc_off[p]] = x;
+        }
+        let signs_orig = pivot_signs(symbolic.form, n);
+        let fwd = &st.perm.fwd;
+        let signs: Vec<i8> = (0..n).map(|k| signs_orig[fwd[k] as usize]).collect();
+        let mut loc = vec![NONE; n];
+        let mut bumped = 0_usize;
+        let min_cols = if symbolic.simplicial {
+            usize::MAX
+        } else {
+            self.opts.min_supernode_cols
+        };
+        // N3.
+        for s in 0..ns {
+            let (s0, s1) = st.cols(s);
+            let nc = s1 - s0;
+            let pat = st.pattern(s);
+            for c in 0..nc {
+                loc[s0 + c] = idx32(c);
+            }
+            for (q, &r) in pat.iter().enumerate() {
+                loc[r as usize] = idx32(nc + q);
+            }
+            let kernel_path = nc >= min_cols;
+            let (head, tail) = blocks.split_at_mut(s);
+            let ls = &mut tail[0];
+            let (dhead, dtail) = diag.split_at_mut(s0);
+            // N3b.
+            for u in symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1] {
+                let d = symbolic.upd_d[u] as usize;
+                let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
+                let (d0, d1) = st.cols(d);
+                let (ld, dd, pat_d) = (&head[d], &dhead[d0..d1], st.pattern(d));
+                if kernel_path && d1 - d0 >= min_cols {
+                    update_kernel(ld, dd, pat_d, a, b, ls, s0, &loc, &mut ws, &self.kernel);
+                } else {
+                    update_scalar(ld, dd, pat_d, a, b, ls, s0, &loc);
+                }
+            }
+            // N3c.
+            if let Err(e) = factor_block(
+                ls,
+                &signs[s0..s1],
+                reg.pivot_tol,
+                reg.bump,
+                &mut dtail[..nc],
+                &mut bumped,
+                kernel_path,
+                &mut ws,
+                &self.kernel,
+            ) {
+                return Err(match e {
+                    PivotError::Zero(c) => KktError::ZeroPivot {
+                        position: fwd[s0 + c] as usize,
+                    },
+                    PivotError::NotFinite(c) => KktError::NotFinite {
+                        position: fwd[s0 + c] as usize,
+                    },
+                });
+            }
+            // N3d.
+            for c in 0..nc {
+                loc[s0 + c] = NONE;
+            }
+            for &r in pat {
+                loc[r as usize] = NONE;
+            }
+        }
+        // N4: L̂ = S⁻¹ L S, Δ̂ = S⁻¹ Δ S⁻¹ (exact, powers of two): the factor
+        // of P K_reg Pᵀ in the caller's units, so that the solves need no
+        // scaling pass.
+        for (s, blk) in blocks.iter_mut().enumerate() {
+            let (s0, s1) = st.cols(s);
+            let nc = s1 - s0;
+            let nr = blk.rows;
+            let pat = st.pattern(s);
+            for c in 0..nc {
+                let sc = scale[fwd[s0 + c] as usize];
+                let col = &mut blk.data[c * nr..(c + 1) * nr];
+                col[c] = col[c] / (sc * sc);
+                diag[s0 + c] = col[c];
+                for i in c + 1..nc {
+                    col[i] = col[i] * sc / scale[fwd[s0 + i] as usize];
+                }
+                for (x, &r) in col[nc..].iter_mut().zip(pat) {
+                    *x = *x * sc / scale[fwd[r as usize] as usize];
+                }
+            }
+        }
+        // N5 (step K3′, (S10)): the lower parts of the blocks.
+        for (s, blk) in blocks.iter().enumerate() {
+            let (s0, _) = st.cols(s);
+            for c in 0..blk.cols {
+                if blk.data[c + c * blk.rows..(c + 1) * blk.rows]
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(KktError::NotFinite {
+                        position: fwd[s0 + c] as usize,
+                    });
+                }
+            }
+        }
+        // N6 (S6).
+        let found = count_inertia(diag.iter().copied(), core::iter::empty::<(T, T, T)>());
+        // Algorithm N never sees the indefinite form (the dispatch above).
+        let inertia = check_inertia(found, symbolic.form, n, || unreachable!("(S6)"))?;
+        debug_assert_eq!(Some(inertia), symbolic.form.expected_inertia(n), "(S6)");
+        let scratch = scratch.unwrap_or_else(|| SolveScratch::new(n, &blocks));
+        Ok((
+            NumericLdl {
+                blocks,
+                diag,
+                pivot_2x2,
+                inertia,
+                bumped,
+                scale,
+                shared: Arc::clone(st),
+                scratch,
+                lblt: None,
+                work: ws,
+            },
+            inertia,
+        ))
+    }
+}
+
 impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
     /// Algorithm M: the `LBLᵀ` of the unregularized augmented system and
     /// of the indefinite form.
@@ -2506,6 +2712,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                     first,
                     delayed,
                 }),
+                work: Scratch::new(),
             },
             inertia,
         ))
@@ -2917,157 +3124,35 @@ impl<T: Real, K: DenseKernel<T>> KktSolver<T> for SupernodalLdl<T, K> {
         k: &CscMatrix<T>,
         reg: Regularization<T>,
     ) -> Result<(NumericLdl<T>, Inertia), KktError> {
-        check_regularization(&reg)?;
-        // K0′.
-        check_form_regularization(symbolic.form, &reg)?;
-        // Algorithm M for the indefinite form and for the unregularized
-        // augmented system (the rule of Chapter 5.15, step N2); Algorithm N
-        // otherwise.
-        if symbolic.form == KktForm::Indefinite
-            || (matches!(symbolic.form, KktForm::Augmented { .. })
-                && !reg.is_quasi_definite()
-                && reg.pivot_tol.is_none())
-        {
-            return self.factorize_lblt(symbolic, k, &reg);
-        }
+        self.factorize_reusing(symbolic, k, reg, None)
+    }
+
+    fn refactorize(
+        &self,
+        symbolic: &SymbolicLdl,
+        k: &CscMatrix<T>,
+        reg: Regularization<T>,
+        numeric: &mut NumericLdl<T>,
+    ) -> Result<Inertia, KktError> {
+        // Step N2′: the blocks of an `LDLᵀ` factor of the same symbolic
+        // phase have the shapes the new one needs. (Algorithm M moves
+        // columns between blocks: its factor is not reused.)
         let st = &symbolic.shared;
-        let n = st.n;
-        let ns = st.n_supernodes();
-        // N1.
-        let (v, scale) = assemble_regularized(&symbolic.lower, symbolic.form, k, &reg)?;
-        // N2.
-        let mut blocks: Vec<DenseBlock<T>> = (0..ns)
-            .map(|s| {
-                let (s0, s1) = st.cols(s);
-                DenseBlock::zeros(s1 - s0 + st.pattern(s).len(), s1 - s0)
-            })
-            .collect();
-        for (p, &x) in v.iter().enumerate() {
-            blocks[symbolic.sc_super[p] as usize].data[symbolic.sc_off[p]] = x;
-        }
-        let signs_orig = pivot_signs(symbolic.form, n);
-        let fwd = &st.perm.fwd;
-        let signs: Vec<i8> = (0..n).map(|k| signs_orig[fwd[k] as usize]).collect();
-        let mut diag = vec![T::ZERO; n];
-        let mut loc = vec![NONE; n];
-        let mut ws = Scratch::new();
-        let mut bumped = 0_usize;
-        let min_cols = if symbolic.simplicial {
-            usize::MAX
-        } else {
-            self.opts.min_supernode_cols
-        };
-        // N3.
-        for s in 0..ns {
-            let (s0, s1) = st.cols(s);
-            let nc = s1 - s0;
-            let pat = st.pattern(s);
-            for c in 0..nc {
-                loc[s0 + c] = idx32(c);
-            }
-            for (q, &r) in pat.iter().enumerate() {
-                loc[r as usize] = idx32(nc + q);
-            }
-            let kernel_path = nc >= min_cols;
-            let (head, tail) = blocks.split_at_mut(s);
-            let ls = &mut tail[0];
-            let (dhead, dtail) = diag.split_at_mut(s0);
-            // N3b.
-            for u in symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1] {
-                let d = symbolic.upd_d[u] as usize;
-                let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
-                let (d0, d1) = st.cols(d);
-                let (ld, dd, pat_d) = (&head[d], &dhead[d0..d1], st.pattern(d));
-                if kernel_path && d1 - d0 >= min_cols {
-                    update_kernel(ld, dd, pat_d, a, b, ls, s0, &loc, &mut ws, &self.kernel);
-                } else {
-                    update_scalar(ld, dd, pat_d, a, b, ls, s0, &loc);
-                }
-            }
-            // N3c.
-            if let Err(e) = factor_block(
-                ls,
-                &signs[s0..s1],
-                reg.pivot_tol,
-                reg.bump,
-                &mut dtail[..nc],
-                &mut bumped,
-                kernel_path,
-                &mut ws,
-                &self.kernel,
-            ) {
-                return Err(match e {
-                    PivotError::Zero(c) => KktError::ZeroPivot {
-                        position: fwd[s0 + c] as usize,
-                    },
-                    PivotError::NotFinite(c) => KktError::NotFinite {
-                        position: fwd[s0 + c] as usize,
-                    },
-                });
-            }
-            // N3d.
-            for c in 0..nc {
-                loc[s0 + c] = NONE;
-            }
-            for &r in pat {
-                loc[r as usize] = NONE;
-            }
-        }
-        // N4: L̂ = S⁻¹ L S, Δ̂ = S⁻¹ Δ S⁻¹ (exact, powers of two): the factor
-        // of P K_reg Pᵀ in the caller's units, so that the solves need no
-        // scaling pass.
-        for (s, blk) in blocks.iter_mut().enumerate() {
-            let (s0, s1) = st.cols(s);
-            let nc = s1 - s0;
-            let nr = blk.rows;
-            let pat = st.pattern(s);
-            for c in 0..nc {
-                let sc = scale[fwd[s0 + c] as usize];
-                let col = &mut blk.data[c * nr..(c + 1) * nr];
-                col[c] = col[c] / (sc * sc);
-                diag[s0 + c] = col[c];
-                for i in c + 1..nc {
-                    col[i] = col[i] * sc / scale[fwd[s0 + i] as usize];
-                }
-                for (x, &r) in col[nc..].iter_mut().zip(pat) {
-                    *x = *x * sc / scale[fwd[r as usize] as usize];
-                }
-            }
-        }
-        // N5 (step K3′, (S10)): the lower parts of the blocks.
-        for (s, blk) in blocks.iter().enumerate() {
-            let (s0, _) = st.cols(s);
-            for c in 0..blk.cols {
-                if blk.data[c + c * blk.rows..(c + 1) * blk.rows]
-                    .iter()
-                    .any(|x| !x.is_finite())
-                {
-                    return Err(KktError::NotFinite {
-                        position: fwd[s0 + c] as usize,
-                    });
-                }
-            }
-        }
-        // N6 (S6).
-        let found = count_inertia(diag.iter().copied(), core::iter::empty::<(T, T, T)>());
-        // Algorithm N never sees the indefinite form (the dispatch above).
-        let inertia = check_inertia(found, symbolic.form, n, || unreachable!("(S6)"))?;
-        debug_assert_eq!(Some(inertia), symbolic.form.expected_inertia(n), "(S6)");
-        let scratch = SolveScratch::new(n, &blocks);
-        Ok((
-            NumericLdl {
-                blocks,
-                diag,
-                pivot_2x2: vec![false; n],
-                inertia,
-                bumped,
-                scale,
-                shared: Arc::clone(st),
-                scratch,
-                lblt: None,
-            },
-            inertia,
-        ))
+        let fits = numeric.lblt.is_none()
+            && Arc::ptr_eq(&numeric.shared, st)
+            && numeric.blocks.len() == st.n_supernodes()
+            && numeric.diag.len() == st.n;
+        let blocks = core::mem::take(&mut numeric.blocks);
+        let reuse = fits.then(|| Reuse {
+            blocks,
+            diag: core::mem::take(&mut numeric.diag),
+            pivot_2x2: core::mem::take(&mut numeric.pivot_2x2),
+            scratch: core::mem::replace(&mut numeric.scratch, SolveScratch::primed(Vec::new())),
+            work: core::mem::replace(&mut numeric.work, Scratch::new()),
+        });
+        let (new, inertia) = self.factorize_reusing(symbolic, k, reg, reuse)?;
+        *numeric = new;
+        Ok(inertia)
     }
 
     #[allow(clippy::too_many_lines)] // S1–S3 with the kernel path, as in the chapter
@@ -3259,6 +3344,71 @@ mod tests {
                 );
                 assert_eq!(Some(i), KktForm::NormalEquations.expected_inertia(12));
                 assert!(le(res, 1e-10, 0.0), "normal seed {seed} {opts:?}: {res}");
+            }
+        }
+    }
+
+    /// Step N2′: `refactorize` returns the bits of `factorize`, whatever
+    /// the factor it is given — one of the same symbolic phase (reused),
+    /// one of another analysis, an `LBLᵀ` one, or what an error left.
+    #[test]
+    fn refactorize_returns_the_bits_of_factorize() {
+        fn same(a: &NumericLdl<f64>, b: &NumericLdl<f64>) -> bool {
+            a.blocks == b.blocks
+                && a.diag
+                    .iter()
+                    .zip(&b.diag)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+                && a.pivot_2x2 == b.pivot_2x2
+                && a.inertia == b.inertia
+                && a.bumped == b.bumped
+        }
+        for seed in [1, 2, 3] {
+            let (k1, _, form) = kkt(12, 30, 0.0, seed);
+            let (k2, _, _) = kkt(12, 30, 6.0, seed);
+            assert_eq!(k1.pattern(), k2.pattern(), "the spread changes values only");
+            let b = rhs(42, seed);
+            for opts in variants() {
+                let s = Naive::new(NaiveDense, opts);
+                let reg = Regularization::default();
+                let sym = s.analyze(&k1.pattern(), form, &Amd::default()).unwrap();
+                let (fresh, inertia) = s.factorize(&sym, &k2, reg).unwrap();
+                // Reused storage.
+                let (mut num, _) = s.factorize(&sym, &k1, reg).unwrap();
+                assert_eq!(s.refactorize(&sym, &k2, reg, &mut num), Ok(inertia));
+                assert!(same(&num, &fresh), "seed {seed} {opts:?}");
+                let (mut x, mut y) = (b.clone(), b.clone());
+                s.solve(&num, &mut x);
+                s.solve(&fresh, &mut y);
+                assert!(x.iter().zip(&y).all(|(u, v)| u.to_bits() == v.to_bits()));
+                // After an error the factor is only storage; the next
+                // call is a factorization all the same.
+                let mut bad = k2.clone();
+                bad.val[0] = f64::NAN;
+                assert!(s.refactorize(&sym, &bad, reg, &mut num).is_err());
+                assert_eq!(s.refactorize(&sym, &k2, reg, &mut num), Ok(inertia));
+                assert!(same(&num, &fresh), "after an error: seed {seed} {opts:?}");
+                // A factor of another analysis of the same pattern.
+                let other = s.analyze(&k1.pattern(), form, &Amd::default()).unwrap();
+                let (mut num, _) = s.factorize(&other, &k1, reg).unwrap();
+                assert_eq!(s.refactorize(&sym, &k2, reg, &mut num), Ok(inertia));
+                assert!(same(&num, &fresh), "other analysis: seed {seed} {opts:?}");
+                // To and from an `LBLᵀ` factor (Algorithm M), when the
+                // unregularized system has one.
+                if let Ok((lblt, li)) = s.factorize(&sym, &k2, Regularization::none()) {
+                    let mut num = lblt.clone();
+                    assert_eq!(s.refactorize(&sym, &k2, reg, &mut num), Ok(inertia));
+                    assert!(same(&num, &fresh), "from LBLᵀ: seed {seed} {opts:?}");
+                    assert_eq!(
+                        s.refactorize(&sym, &k2, Regularization::none(), &mut num),
+                        Ok(li)
+                    );
+                    assert!(same(&num, &lblt), "to LBLᵀ: seed {seed} {opts:?}");
+                    let (mut x, mut y) = (b.clone(), b.clone());
+                    s.solve(&num, &mut x);
+                    s.solve(&lblt, &mut y);
+                    assert!(x.iter().zip(&y).all(|(u, v)| u.to_bits() == v.to_bits()));
+                }
             }
         }
     }

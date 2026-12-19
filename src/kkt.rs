@@ -767,6 +767,29 @@ pub trait KktSolver<T: Real> {
         reg: Regularization<T>,
     ) -> Result<(Self::Numeric, Inertia), KktError>;
 
+    /// [`KktSolver::factorize`] into a factor that already exists, which
+    /// it replaces: a backend may compute the new factor in the storage of
+    /// the old one, so that a sequence of factorizations with one symbolic
+    /// phase (an interior-point method: one per iteration) holds one
+    /// factor at its peak and frees nothing between them. The default
+    /// builds the new factor and then drops the old one. Returns the
+    /// inertia.
+    ///
+    /// # Errors
+    /// As [`KktSolver::factorize`]. After an error `numeric` is not a
+    /// factor of anything: it may only be passed here again, or dropped.
+    fn refactorize(
+        &self,
+        symbolic: &Self::Symbolic,
+        k: &CscMatrix<T>,
+        reg: Regularization<T>,
+        numeric: &mut Self::Numeric,
+    ) -> Result<Inertia, KktError> {
+        let (new, inertia) = self.factorize(symbolic, k, reg)?;
+        *numeric = new;
+        Ok(inertia)
+    }
+
     /// `x ← F⁻¹ x` in place, dense, with `F` the regularized factor.
     ///
     /// # Panics
