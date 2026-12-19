@@ -204,8 +204,10 @@
 //!     and scatters it into its own columns of `s` — so, when `n_m ≥ 2
 //!     PANEL` and `n_m n_r ncols(d) ≥ PAR_UPDATE`, they are made
 //!     `⌈n_m / 2T⌉` columns wide (at least [`PANEL`]) and run on the `T`
-//!     threads, each with its own scratch; the `k` panels keep their
-//!     width. By the paragraph above no bit changes.
+//!     threads, each with its own scratch — `UPDATE_SCRATCH / T` scalars
+//!     a block, so that the scratch of all the threads is that of one;
+//!     the `k` panels are as much narrower. By the paragraph above no bit
+//!     changes.
 //! U1. `A ← L_d[a.., :]` (`n_r × ncols(d)`), `B ← L_d[a..b, :] Δ_d`
 //!     (`n_m × ncols(d)`, the columns scaled by `d_k`), gathered into
 //!     scratch blocks (the rows of a column-major block are strided, and a
@@ -1355,13 +1357,46 @@ fn workers(_threads: usize) -> Option<Arc<Workers>> {
     None
 }
 
+/// The threads of one factorization: the pool and one scratch per thread,
+/// grown as [`Scratch`] is and freed with the factorization.
+struct Threads<T: Real> {
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))] // never built without the feature
+    pool: Arc<Workers>,
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    ws: Vec<Mutex<Scratch<T>>>,
+}
+
+impl<T: Real> Threads<T> {
+    /// `None` for one thread (and always without the feature `parallel`).
+    fn new(threads: usize) -> Option<Self> {
+        let pool = workers(threads)?;
+        #[cfg(feature = "parallel")]
+        let n = pool.current_num_threads();
+        #[cfg(not(feature = "parallel"))]
+        let n = 0;
+        Some(Self {
+            pool,
+            ws: (0..n).map(|_| Mutex::new(Scratch::new())).collect(),
+        })
+    }
+
+    /// The scratch of the calling thread of the pool.
+    #[cfg(feature = "parallel")]
+    fn scratch(&self) -> std::sync::MutexGuard<'_, Scratch<T>> {
+        let t = rayon::current_thread_index().unwrap_or(0) % self.ws.len();
+        self.ws[t]
+            .lock()
+            .expect("a scratch serves one task at a time")
+    }
+}
+
 /// Step D3 on the threads of `pool`: the trailing update of the tile
 /// `[p, q)` of the block `a`, with `wblk = L₂₁ Δ₁` (rows `q..`), one panel
 /// of [`PANEL`] columns a task. A panel reads the columns of the tile and
 /// writes its own.
 #[cfg(feature = "parallel")]
 fn trailing_on_threads<T: Real, K: DenseKernel<T>>(
-    pool: &Workers,
+    th: &Threads<T>,
     a: &mut DenseBlock<T>,
     p: usize,
     q: usize,
@@ -1373,7 +1408,7 @@ fn trailing_on_threads<T: Real, K: DenseKernel<T>>(
     let (w, m) = (q - p, nr - q);
     let (tile, trailing) = a.data.split_at_mut(q * nr);
     let tile = &*tile;
-    pool.install(|| {
+    th.pool.install(|| {
         trailing
             .par_chunks_mut(PANEL * nr)
             .enumerate()
@@ -1383,20 +1418,22 @@ fn trailing_on_threads<T: Real, K: DenseKernel<T>>(
                 let c1 = c0 + wc;
                 let rows = nr - c0;
                 // A ← W[c0 − q.., :], B ← L₂₁[c0 − q..c1 − q, :], C ← A[c0.., c0..c1].
-                let mut ablk = DenseBlock::zeros(rows, w);
-                let mut bblk = DenseBlock::zeros(wc, w);
+                let ws = &mut *th.scratch();
+                let (ablk, bblk, cblk) = (&mut ws.a, &mut ws.c, &mut ws.d);
+                fit(ablk, rows, w);
+                fit(bblk, wc, w);
+                fit(cblk, rows, wc);
                 for j in 0..w {
                     ablk.data[j * rows..(j + 1) * rows]
                         .copy_from_slice(&wblk.data[(c0 - q) + j * m..(j + 1) * m]);
                     bblk.data[j * wc..(j + 1) * wc]
                         .copy_from_slice(&tile[c0 + (p + j) * nr..c1 + (p + j) * nr]);
                 }
-                let mut cblk = DenseBlock::zeros(rows, wc);
                 for j in 0..wc {
                     cblk.data[j * rows..(j + 1) * rows]
                         .copy_from_slice(&chunk[c0 + j * nr..(j + 1) * nr]);
                 }
-                kernel.gemm_sub(&ablk, &bblk, &mut cblk);
+                kernel.gemm_sub(ablk, bblk, cblk);
                 for j in 0..wc {
                     chunk[c0 + j * nr..(j + 1) * nr]
                         .copy_from_slice(&cblk.data[j * rows..(j + 1) * rows]);
@@ -1418,7 +1455,7 @@ fn factor_block<T: Real, K: DenseKernel<T>>(
     kernel_path: bool,
     ws: &mut Scratch<T>,
     kernel: &K,
-    par: Option<&Workers>,
+    par: Option<&Threads<T>>,
 ) -> Result<(), PivotError> {
     let (nr, nc) = (a.rows, a.cols);
     #[cfg(not(feature = "parallel"))]
@@ -1515,7 +1552,7 @@ fn factor_block<T: Real, K: DenseKernel<T>>(
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)] // the operands of Algorithm U
 fn update_on_threads<T: Real, K: DenseKernel<T>>(
-    pool: &Workers,
+    th: &Threads<T>,
     ld: &DenseBlock<T>,
     dd: &[T],
     pat_d: &[u32],
@@ -1531,7 +1568,10 @@ fn update_on_threads<T: Real, K: DenseKernel<T>>(
     let (nrd, ncd) = (ld.rows, ld.cols);
     let (nm, nr) = (b - a, nrd - ncd - a);
     let nrs = ls.rows;
-    let wide = nm.div_ceil(2 * pool.current_num_threads()).max(PANEL);
+    let threads = th.pool.current_num_threads();
+    let wide = nm.div_ceil(2 * threads).max(PANEL);
+    // The scratch of the sequential code, shared out among the threads.
+    let cap = cap / threads;
     // The columns of `s` of each panel, split off in order (`R_d` is
     // increasing).
     let mut parts = Vec::with_capacity(nm.div_ceil(wide));
@@ -1549,22 +1589,25 @@ fn update_on_threads<T: Real, K: DenseKernel<T>>(
         at = hi;
         j0 = j1;
     }
-    pool.install(|| {
+    th.pool.install(|| {
         parts.into_par_iter().for_each(|(j0, j1, lo, out)| {
             let rows = nr - j0;
             let width = (cap / rows).max(PANEL);
             let wj = j1 - j0;
-            let mut cb = DenseBlock::zeros(rows, wj);
+            let ws = &mut *th.scratch();
+            let (ab, bb, cb) = (&mut ws.a, &mut ws.b, &mut ws.c);
+            fit(cb, rows, wj);
+            cb.data.fill(T::ZERO);
             let mut k0 = 0;
             while k0 < ncd {
                 let k1 = (k0 + width).min(ncd);
                 let wk = k1 - k0;
-                let mut ab = DenseBlock::zeros(rows, wk);
+                fit(ab, rows, wk);
                 for k in k0..k1 {
                     let dst = &mut ab.data[(k - k0) * rows..(k - k0 + 1) * rows];
                     gather_col(ld, k, ncd + a + j0, nrd, dst);
                 }
-                let mut bb = DenseBlock::zeros(wj, wk);
+                fit(bb, wj, wk);
                 for k in k0..k1 {
                     let dk = dd[k];
                     for (x, &l) in bb.data[(k - k0) * wj..(k - k0 + 1) * wj]
@@ -1574,7 +1617,7 @@ fn update_on_threads<T: Real, K: DenseKernel<T>>(
                         *x = l * dk;
                     }
                 }
-                kernel.gemm_sub(&ab, &bb, &mut cb);
+                kernel.gemm_sub(ab, bb, cb);
                 k0 = k1;
             }
             for j in j0..j1 {
@@ -1604,7 +1647,7 @@ fn update_kernel<T: Real, K: DenseKernel<T>>(
     ws: &mut Scratch<T>,
     kernel: &K,
     cap: usize,
-    par: Option<&Workers>,
+    par: Option<&Threads<T>>,
 ) {
     let (nrd, ncd) = (ld.rows, ld.cols);
     let e = nrd - ncd;
@@ -2510,7 +2553,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
             self.opts.min_supernode_cols
         };
         // N3.
-        let pool = workers(self.opts.threads);
+        let pool = Threads::<T>::new(self.opts.threads);
         for s in 0..ns {
             let (s0, s1) = st.cols(s);
             let nc = s1 - s0;
@@ -2544,7 +2587,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                         &mut ws,
                         &self.kernel,
                         UPDATE_SCRATCH,
-                        pool.as_deref(),
+                        pool.as_ref(),
                     );
                 } else {
                     update_scalar(ld, dd, pat_d, a, b, ls, s0, &loc);
@@ -2561,7 +2604,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                 kernel_path,
                 &mut ws,
                 &self.kernel,
-                pool.as_deref(),
+                pool.as_ref(),
             ) {
                 return Err(match e {
                     PivotError::Zero(c) => KktError::ZeroPivot {
