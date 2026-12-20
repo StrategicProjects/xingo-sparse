@@ -332,6 +332,17 @@
 //!     was taken as a pivot with the expected inertia — `K` singular, `A`
 //!     of rank 9 of 10; the simplicial path, which kept the terms, reported
 //!     the zero pivot at the same row; L1.9).
+//!     *Panels and threads.* The kernel path runs by the panels of step
+//!     U0 — until 0.7.1 it gathered the whole operands: 136 MB of scratch
+//!     beside 199 MB of blocks on an augmented system of 60 000 rows. A
+//!     column of `B` is computed alone, so a panel may split a `2×2`
+//!     block; a term of the scale is a maximum, whatever the order. And
+//!     as in step N3b the own columns of `s` are independent (an update
+//!     reads `L_d`, `B_d` and writes one column of `s` and its scale; the
+//!     delayed columns receive none, M1): with `T > 1` threads and the
+//!     thresholds of N3b they are shared out in `4T` ranges, each task
+//!     applying to its range every update in the order of the list. No
+//!     bit changes. Steps M3–M6 stay on one thread.
 //! M3. [Pivot.] With `A₁₁` the diagonal block of the `w = nc + nd` active
 //!     columns: `P A₁₁ Pᵀ = L₁₁ B₁ L₁₁ᵀ` by `sytrf` on a copy. A `1×1`
 //!     pivot `d` with `|d| ≤ ζ m_j`, or a `2×2` block whose three entries
@@ -414,6 +425,12 @@
 //!     that one Netlib system (woodw, augmented) did not finish in six
 //!     minutes, and `u = 10⁻⁴` sits in between (tables in the decision
 //!     log).
+//!     *In place.* A root has no row below its block and delays nothing
+//!     (a zero pivot there is the error), so its pass is the only one:
+//!     the block itself is the tile — its buffer goes to `sytrf` and comes
+//!     back as the block of M6 — instead of a copy for the kernel and
+//!     another for the record (twice 98 MB on a root of 3 587 columns).
+//!     Its diagonal is kept aside for the scales `m_i`. The same bits.
 //! M5. [Delay.] Each removed column `k` goes to the parent with its
 //!     reference scale — raised to `|a_kk|` and to the largest term of
 //!     `l_k · u_k`: the pivots the block took *after* `k` was flagged may
@@ -786,11 +803,13 @@ pub struct SupernodalOptions {
     /// growth that turns the pivots below into rounding noise and leaves
     /// the merely small pivots of a barrier method alone).
     pub pivot_threshold: f64,
-    /// Threads of the numeric phase (steps N3b and D3 of Algorithm N) and
-    /// of the backward half of the solve (step S3′ of Algorithm S): `1`
-    /// (the default) is sequential, `0` one per CPU. The factor and the
-    /// solutions are the same for every value, bit for bit. Ignored —
-    /// sequential — without the feature `parallel`, and on the `LBLᵀ` path.
+    /// Threads of the numeric phase (steps N3b and D3 of Algorithm N, step
+    /// M2 of the `LBLᵀ` path) and of the backward half of the solve (step
+    /// S3′ of Algorithm S): `1` (the default) is sequential, `0` one per
+    /// CPU. The factor and the solutions are the same for every value,
+    /// bit for bit. Ignored — sequential — without the feature `parallel`;
+    /// on the `LBLᵀ` path the pivoting (steps M3–M6) and the solves are
+    /// sequential.
     pub threads: usize,
 }
 
@@ -2311,6 +2330,10 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
     pw.active.clear();
     pw.active.extend(0..w);
     pw.removed.clear();
+    // The root block is pivoted where it is (step M4, *In place*); its
+    // diagonal as the block held it is kept for the reference scales.
+    let mut in_place = false;
+    let mut held: Vec<T> = Vec::new();
     // M3 and M4, repeated while a pivot is delayed.
     loop {
         let wa = pw.active.len();
@@ -2343,12 +2366,25 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
             pw.two.push(false);
         } else {
             let tile = &mut pw.tile;
-            fit(tile, wa, wa);
-            tile.data.fill(T::ZERO);
-            for (jj, &j) in pw.active.iter().enumerate() {
-                for (ii, &i) in pw.active.iter().enumerate().skip(jj) {
-                    // `active` is increasing: i ≥ j, the lower triangle.
-                    tile.data[ii + jj * wa] = a.data[i + j * nr0];
+            in_place = root && deg == 0 && wa == w;
+            if in_place {
+                // Nothing is delayed out of a root, so this pass is the
+                // only one and the block itself is the tile.
+                held.extend((0..w).map(|j| a.data[j + j * nr0]));
+                for j in 1..w {
+                    a.data[j * nr0..j * nr0 + j].fill(T::ZERO);
+                }
+                core::mem::swap(&mut tile.data, &mut a.data);
+                tile.rows = wa;
+                tile.cols = wa;
+            } else {
+                fit(tile, wa, wa);
+                tile.data.fill(T::ZERO);
+                for (jj, &j) in pw.active.iter().enumerate() {
+                    for (ii, &i) in pw.active.iter().enumerate().skip(jj) {
+                        // `active` is increasing: i ≥ j, the lower triangle.
+                        tile.data[ii + jj * wa] = a.data[i + j * nr0];
+                    }
                 }
             }
             kernel
@@ -2359,7 +2395,12 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
             // `l_ij b_j l_ij` of the pivots before it.
             for (i, r) in pw.m.iter_mut().enumerate() {
                 let p = pw.active[pw.perm.fwd[i] as usize];
-                *r = a.data[p + p * nr0].abs().max(refs[p]);
+                let d = if in_place {
+                    held[p]
+                } else {
+                    a.data[p + p * nr0]
+                };
+                *r = d.abs().max(refs[p]);
             }
             {
                 let mut j = 0;
@@ -2445,7 +2486,8 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
         let nb = nz + deg;
         let panel = &mut pw.panel;
         fit(panel, nb, wa);
-        for i in 0..wa {
+        // (No row below a block pivoted in place: `nb = 0`.)
+        for i in 0..if nb > 0 { wa } else { 0 } {
             let j = pw.active[pw.perm.fwd[i] as usize];
             let col = &mut panel.data[i * nb..(i + 1) * nb];
             for (r, &(k, _)) in pw.removed.iter().enumerate() {
@@ -2594,24 +2636,33 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
     }
     // M6: the new block.
     let nrn = wa + nb;
-    let next = &mut pw.next;
-    fit(next, nrn, wa);
-    next.data.fill(T::ZERO);
-    for i in 0..wa {
-        let col = &mut next.data[i * nrn..(i + 1) * nrn];
-        col[i..wa].copy_from_slice(&pw.tile.data[i + i * wa..(i + 1) * wa]);
-        col[wa..].copy_from_slice(&panel.data[i * nb..(i + 1) * nb]);
-        diag[i] = pw.tile.data[i + i * wa];
-        two[i] = pw.two[i];
+    if in_place {
+        // The tile is the block: it takes its buffer back.
+        for i in 0..wa {
+            diag[i] = pw.tile.data[i + i * wa];
+            two[i] = pw.two[i];
+        }
+        core::mem::swap(&mut a.data, &mut pw.tile.data);
+    } else {
+        let next = &mut pw.next;
+        fit(next, nrn, wa);
+        next.data.fill(T::ZERO);
+        for i in 0..wa {
+            let col = &mut next.data[i * nrn..(i + 1) * nrn];
+            col[i..wa].copy_from_slice(&pw.tile.data[i + i * wa..(i + 1) * wa]);
+            col[wa..].copy_from_slice(&panel.data[i * nb..(i + 1) * nb]);
+            diag[i] = pw.tile.data[i + i * wa];
+            two[i] = pw.two[i];
+        }
+        // Copied back, not swapped: a swap hands the block the buffer of
+        // the scratch, with the capacity of the largest block before it,
+        // for as long as the factor lives (348 MB held for 199 MB of
+        // blocks on an augmented system of 60 000 rows). The block
+        // shrinks when columns were delayed.
+        a.data.clear();
+        a.data.extend_from_slice(&next.data);
+        a.data.shrink_to_fit();
     }
-    // Copied back, not swapped: a swap hands the block the buffer of the
-    // scratch, with the capacity of the largest block before it, for as
-    // long as the factor lives (348 MB held for 199 MB of blocks on an
-    // augmented system of 60 000 rows). The block shrinks when columns
-    // were delayed.
-    a.data.clear();
-    a.data.extend_from_slice(&next.data);
-    a.data.shrink_to_fit();
     a.rows = nrn;
     a.cols = wa;
     pw.cols.clear();
@@ -2620,6 +2671,88 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
     cols.clear();
     cols.extend_from_slice(&pw.cols);
     Ok(out)
+}
+
+/// Step M2 on the threads of `th`, as [`updates_on_threads`] does step
+/// N3b: the own columns of `s` are shared out in ranges (the reference
+/// scales with them) and each task applies to its range, in the order of
+/// the sequential loop, the part of every update that falls in it.
+/// Returns `false`, with nothing done, when the updates are too small.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)] // the operands of step M2
+fn updates_lblt_on_threads<T: Real, K: DenseKernel<T>>(
+    th: &Threads<T>,
+    symbolic: &SymbolicLdl,
+    s: usize,
+    head: &[DenseBlock<T>],
+    diag: &[T],
+    two: &[bool],
+    starts: &[u32],
+    drow_ptr: &[usize],
+    ls: &mut DenseBlock<T>,
+    loc: &[u32],
+    dscale: &mut [T],
+    kernel_path: bool,
+    min_cols: usize,
+    kernel: &K,
+) -> bool {
+    use rayon::prelude::*;
+    let st = &symbolic.shared;
+    let (s0, s1) = st.cols(s);
+    let nc = s1 - s0;
+    let upd = symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1];
+    if nc < 2 * PANEL {
+        return false;
+    }
+    let mut work = 0_usize;
+    for u in upd.clone() {
+        let d = symbolic.upd_d[u] as usize;
+        let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
+        work = work.saturating_add((b - a) * (st.pattern(d).len() - a) * head[d].cols);
+    }
+    if work < PAR_UPDATE {
+        return false;
+    }
+    let threads = th.pool.current_num_threads();
+    let wide = nc.div_ceil(4 * threads).max(PANEL / 2);
+    let nrs = ls.rows;
+    let cap = UPDATE_SCRATCH / threads;
+    th.pool.install(|| {
+        // The delayed columns of the block, after the own ones, receive
+        // no update (step M1).
+        ls.data[..nc * nrs]
+            .par_chunks_mut(wide * nrs)
+            .zip(dscale.par_chunks_mut(wide))
+            .enumerate()
+            .for_each(|(p, (out, ds))| {
+                let c0 = s0 + p * wide;
+                let c1 = c0 + ds.len();
+                let ws = &mut *th.scratch();
+                for u in upd.clone() {
+                    let d = symbolic.upd_d[u] as usize;
+                    let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
+                    let pat_d = st.pattern(d);
+                    // The rows of `d` in the columns `[c0, c1)` of `s`.
+                    let a1 = a + pat_d[a..b].partition_point(|&r| (r as usize) < c0);
+                    let b1 = a + pat_d[a..b].partition_point(|&r| (r as usize) < c1);
+                    if a1 == b1 {
+                        continue;
+                    }
+                    let ld = &head[d];
+                    let (d0, d1) = (starts[d] as usize, starts[d + 1] as usize);
+                    let off = drow_ptr[d + 1] - drow_ptr[d];
+                    let (dd, td) = (&diag[d0..d1], &two[d0..d1]);
+                    if kernel_path && ld.cols >= min_cols {
+                        update_lblt_kernel(
+                            ld, dd, td, off, pat_d, a1, b1, out, nrs, c0, loc, ds, ws, kernel, cap,
+                        );
+                    } else {
+                        update_lblt_scalar(ld, dd, td, off, pat_d, a1, b1, out, nrs, c0, loc, ds);
+                    }
+                }
+            });
+    });
+    true
 }
 
 /// Algorithm U for the `LBLᵀ` path (step M2), kernel path: as
@@ -2639,66 +2772,90 @@ fn update_lblt_kernel<T: Real, K: DenseKernel<T>>(
     pat_d: &[u32],
     a: usize,
     b: usize,
-    ls: &mut DenseBlock<T>,
+    out: &mut [T],
+    nrs: usize,
     s0: usize,
     loc: &[u32],
     dscale: &mut [T],
     ws: &mut Scratch<T>,
     kernel: &K,
+    cap: usize,
 ) {
     let (nrd, ncd) = (ld.rows, ld.cols);
     let base = ncd + off;
     let e = nrd - base;
     let (nm, nr) = (b - a, e - a);
-    let ab = &mut ws.a;
-    fit(ab, nr, ncd);
-    for k in 0..ncd {
-        gather_col(ld, k, base + a, nrd, &mut ab.data[k * nr..(k + 1) * nr]);
-    }
-    let bb = &mut ws.b;
-    fit(bb, nm, ncd);
-    let mut k = 0;
-    while k < ncd {
-        let lk = &ld.data[k * nrd + base + a..k * nrd + base + b];
-        if td[k] {
-            let lk1 = &ld.data[(k + 1) * nrd + base + a..(k + 1) * nrd + base + b];
-            let (e11, e21, e22) = (dd[k], ld.data[k + 1 + k * nrd], dd[k + 1]);
-            for j in 0..nm {
-                let (t0, t1) = (e11 * lk[j] + e21 * lk1[j], e21 * lk[j] + e22 * lk1[j]);
-                bb.data[k * nm + j] = t0;
-                bb.data[(k + 1) * nm + j] = t1;
-                // The term of the pair in the sum of the diagonal (step M2),
-                // as the simplicial path forms it.
-                let cj = pat_d[a + j] as usize - s0;
-                dscale[cj] = dscale[cj].max((lk[j] * t0 + lk1[j] * t1).abs());
+    // U0: the panels, as in `update_kernel`.
+    let mut j0 = 0;
+    while j0 < nm {
+        let rows = nr - j0;
+        let width = (cap / rows).max(PANEL);
+        let j1 = (j0 + width).min(nm);
+        let wj = j1 - j0;
+        let cb = &mut ws.c;
+        fit(cb, rows, wj);
+        cb.data.fill(T::ZERO);
+        // Column `k` is the second of a 2×2 block (a panel may split one).
+        let mut second = false;
+        let mut k0 = 0;
+        while k0 < ncd {
+            let k1 = (k0 + width).min(ncd);
+            let wk = k1 - k0;
+            let ab = &mut ws.a;
+            fit(ab, rows, wk);
+            for k in k0..k1 {
+                let dst = &mut ab.data[(k - k0) * rows..(k - k0 + 1) * rows];
+                gather_col(ld, k, base + a + j0, nrd, dst);
             }
-            k += 2;
-        } else {
-            let dk = dd[k];
-            for (j, (x, &l)) in bb.data[k * nm..(k + 1) * nm].iter_mut().zip(lk).enumerate() {
-                *x = l * dk;
-                // The term of pivot k in the sum of the diagonal (step M2).
-                let cj = pat_d[a + j] as usize - s0;
-                dscale[cj] = dscale[cj].max((l * *x).abs());
+            let bb = &mut ws.b;
+            fit(bb, wj, wk);
+            for k in k0..k1 {
+                let rows_m = |c: usize| &ld.data[c * nrd + base + a + j0..c * nrd + base + a + j1];
+                let x = &mut bb.data[(k - k0) * wj..(k - k0 + 1) * wj];
+                if td[k] {
+                    let first = if second { k - 1 } else { k };
+                    let (lk, lk1) = (rows_m(first), rows_m(first + 1));
+                    let (e11, e21, e22) =
+                        (dd[first], ld.data[first + 1 + first * nrd], dd[first + 1]);
+                    for j in 0..wj {
+                        let (t0, t1) = (e11 * lk[j] + e21 * lk1[j], e21 * lk[j] + e22 * lk1[j]);
+                        if second {
+                            x[j] = t1;
+                        } else {
+                            x[j] = t0;
+                            // The term of the pair in the sum of the diagonal
+                            // (step M2), as the simplicial path forms it.
+                            let cj = pat_d[a + j0 + j] as usize - s0;
+                            dscale[cj] = dscale[cj].max((lk[j] * t0 + lk1[j] * t1).abs());
+                        }
+                    }
+                    second = !second;
+                } else {
+                    let dk = dd[k];
+                    for (j, (x, &l)) in x.iter_mut().zip(rows_m(k)).enumerate() {
+                        *x = l * dk;
+                        // The term of pivot k in the sum of the diagonal (step M2).
+                        let cj = pat_d[a + j0 + j] as usize - s0;
+                        dscale[cj] = dscale[cj].max((l * *x).abs());
+                    }
+                }
             }
-            k += 1;
+            kernel.gemm_sub(ab, bb, &mut ws.c);
+            k0 = k1;
         }
-    }
-    let cb = &mut ws.c;
-    fit(cb, nr, nm);
-    cb.data.fill(T::ZERO);
-    kernel.gemm_sub(ab, bb, cb);
-    let nrs = ls.rows;
-    for j in 0..nm {
-        let cj = pat_d[a + j] as usize - s0;
-        let col = &cb.data[j * nr..(j + 1) * nr];
-        // The sum of the terms above joins the scale as well (it can exceed
-        // the largest term when the terms share a sign).
-        dscale[cj] = dscale[cj].max(col[j].abs());
-        let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
-        for i in j..nr {
-            dst[loc[pat_d[a + i] as usize] as usize] += col[i];
+        let cb = &ws.c;
+        for j in j0..j1 {
+            let cj = pat_d[a + j] as usize - s0;
+            let col = &cb.data[(j - j0) * rows..(j - j0 + 1) * rows];
+            // The sum of the terms above joins the scale as well (it can exceed
+            // the largest term when the terms share a sign).
+            dscale[cj] = dscale[cj].max(col[j - j0].abs());
+            let dst = &mut out[cj * nrs..(cj + 1) * nrs];
+            for i in j..nr {
+                dst[loc[pat_d[a + i] as usize] as usize] += col[i - j0];
+            }
         }
+        j0 = j1;
     }
 }
 
@@ -2712,7 +2869,8 @@ fn update_lblt_scalar<T: Real>(
     pat_d: &[u32],
     a: usize,
     b: usize,
-    ls: &mut DenseBlock<T>,
+    out: &mut [T],
+    nrs: usize,
     s0: usize,
     loc: &[u32],
     dscale: &mut [T],
@@ -2720,7 +2878,6 @@ fn update_lblt_scalar<T: Real>(
     let (nrd, ncd) = (ld.rows, ld.cols);
     let base = ncd + off;
     let e = nrd - base;
-    let nrs = ls.rows;
     let mut k = 0;
     while k < ncd {
         let col = &ld.data[k * nrd + base..(k + 1) * nrd];
@@ -2731,7 +2888,7 @@ fn update_lblt_scalar<T: Real>(
                 let (t0, t1) = (e11 * col[j] + e21 * col1[j], e21 * col[j] + e22 * col1[j]);
                 let cj = pat_d[j] as usize - s0;
                 dscale[cj] = dscale[cj].max((col[j] * t0 + col1[j] * t1).abs());
-                let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
+                let dst = &mut out[cj * nrs..(cj + 1) * nrs];
                 for i in j..e {
                     dst[loc[pat_d[i] as usize] as usize] -= col[i] * t0 + col1[i] * t1;
                 }
@@ -2743,7 +2900,7 @@ fn update_lblt_scalar<T: Real>(
                 let t = col[j] * dk;
                 let cj = pat_d[j] as usize - s0;
                 dscale[cj] = dscale[cj].max((col[j] * t).abs());
-                let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
+                let dst = &mut out[cj * nrs..(cj + 1) * nrs];
                 for i in j..e {
                     dst[loc[pat_d[i] as usize] as usize] -= col[i] * t;
                 }
@@ -3196,6 +3353,8 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
         let mut inbox: Vec<Vec<DelayedCol<T>>> = (0..ns).map(|_| Vec::new()).collect();
         let mut loc = vec![NONE; n];
         let mut ws = Scratch::new();
+        #[cfg(feature = "parallel")]
+        let pool = Threads::<T>::new(self.opts.threads);
         let mut pw = PivotWork::new();
         let mut cols: Vec<u32> = Vec::new();
         let mut refs: Vec<T> = Vec::new();
@@ -3251,14 +3410,43 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                 }
             }
             let kernel_path = w >= min_cols;
+            // M2 on the threads: the columns of `s` shared out.
+            #[cfg(feature = "parallel")]
+            let shared = pool.as_ref().is_some_and(|th| {
+                updates_lblt_on_threads(
+                    th,
+                    symbolic,
+                    s,
+                    head,
+                    &diag[..next],
+                    &two[..next],
+                    &starts,
+                    &drow_ptr,
+                    ls,
+                    &loc,
+                    &mut dscale[s0..s1],
+                    kernel_path,
+                    min_cols,
+                    &self.kernel,
+                )
+            });
+            #[cfg(not(feature = "parallel"))]
+            let shared = false;
             // M2.
-            for u in symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1] {
+            let upd = if shared {
+                0..0
+            } else {
+                symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1]
+            };
+            for u in upd {
                 let d = symbolic.upd_d[u] as usize;
                 let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
                 let ld = &head[d];
                 let (d0, d1) = (starts[d] as usize, starts[d + 1] as usize);
                 let off = drow_ptr[d + 1] - drow_ptr[d];
                 let (dd, td, pat_d) = (&diag[d0..d1], &two[d0..d1], st.pattern(d));
+                let nrs = ls.rows;
+                let ds = &mut dscale[s0..s1];
                 if kernel_path && ld.cols >= min_cols {
                     update_lblt_kernel(
                         ld,
@@ -3268,12 +3456,14 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                         pat_d,
                         a,
                         b,
-                        ls,
+                        &mut ls.data,
+                        nrs,
                         s0,
                         &loc,
-                        &mut dscale[s0..s1],
+                        ds,
                         &mut ws,
                         &self.kernel,
+                        UPDATE_SCRATCH,
                     );
                 } else {
                     update_lblt_scalar(
@@ -3284,10 +3474,11 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                         pat_d,
                         a,
                         b,
-                        ls,
+                        &mut ls.data,
+                        nrs,
                         s0,
                         &loc,
-                        &mut dscale[s0..s1],
+                        ds,
                     );
                 }
             }
@@ -4205,6 +4396,229 @@ mod tests {
         update_scalar(&ld, &dd, &pat_d, a, b, &mut ls.data, ncs + nps, s0, &loc);
         for (x, y) in whole.data.iter().zip(&ls.data) {
             assert!(approx_eq(*x, *y, 1e-12), "{x} {y}");
+        }
+    }
+
+    /// Step M2 by panels (U0 on the `LBLᵀ` path): the bits of the update
+    /// in one piece and the same reference scales, on a descendant of 70
+    /// columns with three delayed rows and three `2×2` blocks — one of
+    /// them at the columns 31 and 32, which the panels of 32 columns
+    /// split — and the scratch within the panels.
+    #[test]
+    fn the_lblt_update_by_panels_returns_the_bits_of_the_whole_one() {
+        let (ncd, off, e, a, b) = (70_usize, 3_usize, 90_usize, 10_usize, 60_usize);
+        let nrd = ncd + off + e;
+        let mut r = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            f64::from(u32::try_from(r >> 40).expect("24 bits")) / f64::from(1_u32 << 24) - 0.5
+        };
+        let mut ld = DenseBlock::zeros(nrd, ncd);
+        for x in &mut ld.data {
+            *x = next();
+        }
+        let dd: Vec<f64> = (0..ncd).map(|_| 1.0 + next()).collect();
+        let mut td = vec![false; ncd];
+        for k in [5, 31, 68] {
+            td[k] = true;
+            td[k + 1] = true;
+        }
+        let s0 = 1000_usize;
+        let pat_d: Vec<u32> = (0..10)
+            .map(|i| 900 + i)
+            .chain((0..50).map(|i| 1000 + 2 * i))
+            .chain((0..30).map(|i| 2000 + 3 * i))
+            .map(|v| u32::try_from(v).unwrap())
+            .collect();
+        let (ncs, nps) = (100_usize, 40_usize);
+        let mut loc = vec![NONE; 3000];
+        for c in 0..ncs {
+            loc[s0 + c] = idx32(c);
+        }
+        for (q, row) in (0..30).map(|i| 2000 + 3 * i).chain(2500..2510).enumerate() {
+            loc[row] = idx32(ncs + q);
+        }
+        let nrs = ncs + nps;
+        let run = |cap: usize| {
+            let mut ls = DenseBlock::zeros(nrs, ncs);
+            let mut scale = vec![0.0; ncs];
+            let mut ws = Scratch::new();
+            update_lblt_kernel(
+                &ld,
+                &dd,
+                &td,
+                off,
+                &pat_d,
+                a,
+                b,
+                &mut ls.data,
+                nrs,
+                s0,
+                &loc,
+                &mut scale,
+                &mut ws,
+                &NaiveDense,
+                cap,
+            );
+            (ls, scale, ws.a.data.capacity().max(ws.c.data.capacity()))
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let (whole, scale, big) = run(usize::MAX);
+        let (panels, scale_p, small) = run(1);
+        assert!(whole.data.iter().any(|x| *x != 0.0));
+        assert_eq!(bits(&whole.data), bits(&panels.data));
+        assert_eq!(bits(&scale), bits(&scale_p));
+        assert!(big >= 80 * 70 && small <= 80 * PANEL, "{big} {small}");
+        // The plain loops: the same scales' terms, the update to rounding.
+        let mut ls = DenseBlock::zeros(nrs, ncs);
+        let mut scale_s = vec![0.0; ncs];
+        update_lblt_scalar(
+            &ld,
+            &dd,
+            &td,
+            off,
+            &pat_d,
+            a,
+            b,
+            &mut ls.data,
+            nrs,
+            s0,
+            &loc,
+            &mut scale_s,
+        );
+        for (x, y) in whole.data.iter().zip(&ls.data) {
+            assert!(approx_eq(*x, *y, 1e-12), "{x} {y}");
+        }
+    }
+
+    /// Step M4 *in place*: a root block pivoted where it is leaves the
+    /// bits of the same block pivoted through the tile (as a block that
+    /// is not a root, with no row below and nothing delayed), `2×2`
+    /// pivots and swaps included.
+    #[test]
+    fn the_root_pivoted_in_place_has_the_bits_of_the_tile() {
+        let w = 90_usize;
+        let mut r = 0x1234_5678_9abc_def1_u64;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            f64::from(u32::try_from(r >> 40).expect("24 bits")) / f64::from(1_u32 << 24) - 0.5
+        };
+        let mut a0 = DenseBlock::zeros(w, w);
+        for j in 0..w {
+            for i in j..w {
+                // A weak diagonal on every third column: pairs and swaps.
+                let v = next();
+                a0.data[i + j * w] = if i == j && j % 3 == 0 { v * 1e-3 } else { v };
+            }
+        }
+        let run = |root: bool| {
+            let mut a = a0.clone();
+            let mut cols: Vec<u32> = (0..w).map(idx32).collect();
+            let refs = vec![0.0; w];
+            let (mut diag, mut two) = (vec![0.0; w], vec![false; w]);
+            let mut pw = PivotWork::new();
+            let out = pivot_block(
+                &mut a,
+                w,
+                &mut cols,
+                &refs,
+                1e-12,
+                1e8,
+                root,
+                &mut diag,
+                &mut two,
+                &mut pw,
+                &NaiveDense,
+            );
+            assert!(out.is_ok_and(|d| d.is_empty()));
+            (a, cols, diag, two)
+        };
+        let (tile, in_place) = (run(false), run(true));
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!((in_place.0.rows, in_place.0.cols), (w, w));
+        assert_eq!(bits(&in_place.0.data), bits(&tile.0.data));
+        assert_eq!(in_place.1, tile.1);
+        assert_eq!(bits(&in_place.2), bits(&tile.2));
+        assert_eq!(in_place.3, tile.3);
+        assert!(
+            tile.3.iter().any(|&t| t) && tile.1.iter().enumerate().any(|(i, &c)| c as usize != i)
+        );
+    }
+
+    /// Step M2 on several threads: the three supernodes of
+    /// `the_threads_return_the_bits_of_one`, indefinite (signs of the
+    /// diagonal alternating, and `2×2` pivots in the first block, whose
+    /// first columns have a null diagonal and a strong neighbour). The
+    /// `LBLᵀ` factor and the solution are those of one thread, bit for
+    /// bit, on the kernel path and on the plain loops.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_threads_return_the_bits_of_one_on_the_lblt_path() {
+        let (h, r) = (100, 300);
+        let n = 2 * h + r;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            f64::from(u32::try_from(seed % 2001).unwrap()) / 1000.0 - 1.0
+        };
+        let mut t = Vec::new();
+        for j in 0..n {
+            let paired = j < 20;
+            if !paired {
+                let sign = if j % 2 == 0 { 1.0 } else { -1.0 };
+                t.push((Row(idx32(j)), Col(idx32(j)), sign * (400.0 + next())));
+            }
+            let block_end = if j < h {
+                h
+            } else if j < 2 * h {
+                2 * h
+            } else {
+                n
+            };
+            for i in (j + 1..block_end).chain(if j < 2 * h { 2 * h..n } else { n..n }) {
+                let v = if paired && j % 2 == 0 && i == j + 1 {
+                    500.0
+                } else {
+                    next()
+                };
+                t.push((Row(idx32(i)), Col(idx32(j)), v));
+            }
+        }
+        let k = CscMatrix::from_triplets(n, n, &t).unwrap();
+        let factor = |threads, min_supernode_cols| {
+            let opts = SupernodalOptions {
+                relax_zeros: 0,
+                supernodal_switch: 0.0,
+                threads,
+                min_supernode_cols,
+                ..SupernodalOptions::default()
+            };
+            let s = Naive::new(NaiveDense, opts);
+            let sym = s
+                .analyze(&k.pattern(), KktForm::Indefinite, &Natural)
+                .unwrap();
+            assert_eq!(sym.n_supernodes(), 3);
+            let (num, _) = s.factorize(&sym, &k, Regularization::none()).unwrap();
+            assert!(num.lblt.is_some() && num.pivot_2x2.iter().any(|&p| p));
+            let mut x = rhs(n, 7);
+            s.solve(&num, &mut x);
+            (num.blocks, num.diag, x)
+        };
+        for min_cols in [SupernodalOptions::default().min_supernode_cols, 200] {
+            let one = factor(1, min_cols);
+            for threads in [2, 3, 8, 0] {
+                let many = factor(threads, min_cols);
+                assert_eq!(many.0, one.0, "{threads} threads");
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&many.1), bits(&one.1), "{threads} threads");
+                assert_eq!(bits(&many.2), bits(&one.2), "{threads} threads");
+            }
         }
     }
 

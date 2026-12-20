@@ -34,6 +34,15 @@ version may change the public API.
   time, in the order of the pivots; a row swap applies the panel first.
   The same bits. The `LBLᵀ` factorization with a root block of 3 587
   columns: 4.4 → 3.3 s; of 1 898: 0.33 → 0.21 s.
+- `LBLᵀ` path of `SupernodalLdl`: the updates of a supernode by its
+  descendants run by panels of bounded scratch, as the `LDLᵀ` ones (they
+  gathered whole operands: 136 MB beside 199 MB of blocks), and, with the
+  feature `parallel` and `threads > 1`, on the threads, shared out by
+  ranges of columns. The root block is pivoted where it is, without the two
+  copies of it. The same bits, for every number of threads. Augmented
+  system of 60 000 rows with a band (root of 3 587 columns): peak 800 →
+  461 MB, 3.3 → 2.95 s on one thread and 1.8 s on eight; of 150 000 rows:
+  1.85 → 0.9 s on eight.
 
 ## [0.7.1] — 2026-12-20
 
