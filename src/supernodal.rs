@@ -534,6 +534,41 @@
 //! simplicial solve. Finally `x_{fwd[k]} ← y_k`. Nothing is allocated
 //! while the work vector is free (invariant (L5)); the factor is read only.
 //!
+//! S3′. \[Threads; feature `parallel`, [`SupernodalOptions::threads`] `T >
+//!     1`.\] In S3 a supernode reads the entries of its ancestors and
+//!     writes its own: two supernodes neither of which is an ancestor of
+//!     the other are independent. With the cut of Algorithm C below: the
+//!     supernodes of the top in decreasing order, as in S3; a copy of the
+//!     entries of the top (the tasks read them while other tasks write
+//!     between them); then one task per run of subtrees, each walking its
+//!     supernodes in decreasing order with the statements of S3 — the
+//!     pattern rows of a supernode gathered once, those of its own run
+//!     from `y` and those of the top from the copy, the outer dot of a
+//!     column being step D of Chapter 5.16 on the gathered values (the
+//!     partial sums of the gathered dot of S3, in the same order). Every
+//!     entry is computed by the same operations on the same operands: the
+//!     bits of S3. S1 stays on one thread: a row of the top receives the
+//!     updates of every column below it in increasing order of column,
+//!     and the rounding makes that order part of the result. Measured on
+//!     the barrier with 8 threads, see D-0288.
+//!
+//! ## Algorithm C (Cut of the supernodal tree for S3′)
+//! With `w(s)` the stored entries of the subtree of `s` (`n_r n_c` summed
+//! over it), `W` their total and `T` the threads:
+//! C1. [Top.] `s` is in the top when `w(s) > W / 4T`: a set closed under
+//!     taking the parent.
+//! C2. [Subtrees.] The other supernodes whose parent is in the top (or
+//!     that have none) are roots; the subtree of a root `r` is the run of
+//!     supernodes `[r + 1 − size(r), r]` (the supernodes are in
+//!     postorder; checked: every supernode of the run has its parent in
+//!     the run, or the cut is given up).
+//! C3. [Tasks.] Consecutive subtrees with no supernode of the top between
+//!     them are joined into one task until it holds `1/4T` of the entries
+//!     below the top. A task is a run of supernodes, hence a run of
+//!     columns.
+//! The cut is kept only if there are two tasks and `PAR_SOLVE` entries
+//! below the top; without it S3 runs as written.
+//!
 //! S0′. \[Kernel path; task L1.8.\] For a supernode `s` with `n_c(s) ≥ 2`
 //!     and `n_r(s) ≥ kernel.solve_min_rows()` ([`DenseKernel::solve_min_rows`]):
 //!     gather `g ← (y_{s₀..s₁}, y[R_s])` into the tail of the factor's work
@@ -581,7 +616,9 @@
 //! (L4) Every `(d, a, b)` of A7 has `d < s`, `R_d[a..b) ⊆ [s₀, s₁)` and
 //!      `R_d[b..] ⊆ R_s`.
 //! (L5) [`KktSolver::solve`] allocates nothing (its work vector belongs to
-//!      the factor) and reads the factor only — on the kernel path of S0′
+//!      the factor; on several threads, step S3′, this is said of the solve
+//!      itself and not of the thread pool it hands the tasks to) and reads
+//!      the factor only — on the kernel path of S0′
 //!      too (the gather area is part of the work vector), and from the
 //!      first call: the mutex around the work vector is primed (locked and
 //!      released once) by the factorization and by a clone, because where
@@ -738,10 +775,11 @@ pub struct SupernodalOptions {
     /// growth that turns the pivots below into rounding noise and leaves
     /// the merely small pivots of a barrier method alone).
     pub pivot_threshold: f64,
-    /// Threads of the numeric phase (steps N3b and D3 of Algorithm N): `1`
-    /// (the default) is sequential, `0` one per CPU. The factor is the
-    /// same for every value, bit for bit. Ignored — sequential — without
-    /// the feature `parallel`, and on the `LBLᵀ` path.
+    /// Threads of the numeric phase (steps N3b and D3 of Algorithm N) and
+    /// of the backward half of the solve (step S3′ of Algorithm S): `1`
+    /// (the default) is sequential, `0` one per CPU. The factor and the
+    /// solutions are the same for every value, bit for bit. Ignored —
+    /// sequential — without the feature `parallel`, and on the `LBLᵀ` path.
     pub threads: usize,
 }
 
@@ -771,6 +809,111 @@ struct Structure {
     /// `R_s` for every supernode, CSR.
     row_ptr: Vec<usize>,
     row_idx: Vec<u32>,
+    /// The cut of Algorithm C, when step S3′ applies.
+    cut: Option<Cut>,
+}
+
+/// The cut of the supernodal tree (Algorithm C).
+#[derive(Debug)]
+struct Cut {
+    /// The supernodes of the top, increasing.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))] // never built without the feature
+    top: Vec<u32>,
+    /// The tasks: runs `[a, b)` of supernodes, increasing.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    tasks: Vec<(u32, u32)>,
+    /// The largest `n_r` of a supernode below the top.
+    rows: usize,
+}
+
+impl Cut {
+    /// What the work vector of a solve holds for step S3′ beyond that of
+    /// S1–S3: the copy of `y` and one gather area per task.
+    fn work_len(&self, n: usize) -> usize {
+        n + self.tasks.len() * self.rows
+    }
+}
+
+/// Algorithm C for `threads` threads; `None` when S3 stays as written.
+#[cfg(feature = "parallel")]
+fn tree_cut(bounds: &[u32], row_ptr: &[usize], row_idx: &[u32], threads: usize) -> Option<Cut> {
+    if threads <= 1 {
+        return None;
+    }
+    let ns = bounds.len() - 1;
+    let none = usize::MAX;
+    let deg = |s: usize| row_ptr[s + 1] - row_ptr[s];
+    let ncols = |s: usize| (bounds[s + 1] - bounds[s]) as usize;
+    let own = |s: usize| ncols(s) * (ncols(s) + deg(s));
+    let mut parent = vec![none; ns];
+    let mut w: Vec<usize> = (0..ns).map(own).collect();
+    let mut size = vec![1_usize; ns];
+    for s in 0..ns {
+        if deg(s) > 0 {
+            let r = row_idx[row_ptr[s]];
+            let p = bounds.partition_point(|&b| b <= r) - 1;
+            if p <= s {
+                return None;
+            }
+            parent[s] = p;
+            w[p] += w[s];
+            size[p] += size[s];
+        }
+    }
+    // C1.
+    let total: usize = (0..ns).map(own).sum();
+    let lim = total / (4 * threads);
+    let below: usize = (0..ns).filter(|&s| w[s] <= lim).map(own).sum();
+    if below < PAR_SOLVE {
+        return None;
+    }
+    let target = below / (4 * threads);
+    // C2, C3.
+    let mut cut = Cut {
+        top: Vec::new(),
+        tasks: Vec::new(),
+        rows: 0,
+    };
+    let mut open: Option<(usize, usize, usize)> = None; // first, end, entries
+    for s in 0..ns {
+        if w[s] > lim {
+            cut.top.push(idx32(s));
+            if let Some((a, b, _)) = open.take() {
+                cut.tasks.push((idx32(a), idx32(b)));
+            }
+            continue;
+        }
+        cut.rows = cut.rows.max(ncols(s) + deg(s));
+        if parent[s] != none && w[parent[s]] <= lim {
+            continue;
+        }
+        let first = s + 1 - size[s];
+        if (first..s).any(|d| parent[d] == none || parent[d] > s) {
+            return None;
+        }
+        let (a, _, got) = match open.take() {
+            Some((a, b, got)) if b == first => (a, b, got),
+            Some((a, b, _)) => {
+                cut.tasks.push((idx32(a), idx32(b)));
+                (first, first, 0)
+            }
+            None => (first, first, 0),
+        };
+        if got + w[s] >= target {
+            cut.tasks.push((idx32(a), idx32(s + 1)));
+        } else {
+            open = Some((a, s + 1, got + w[s]));
+        }
+    }
+    if let Some((a, b, _)) = open {
+        cut.tasks.push((idx32(a), idx32(b)));
+    }
+    (cut.tasks.len() >= 2).then_some(cut)
+}
+
+#[cfg(not(feature = "parallel"))]
+fn tree_cut(_: &[u32], _: &[usize], _: &[u32], _: usize) -> Option<Cut> {
+    None
 }
 
 impl Structure {
@@ -1015,10 +1158,11 @@ pub struct NumericLdl<T: Real = f64> {
 struct SolveScratch<T>(Mutex<Vec<T>>);
 
 impl<T: Real> SolveScratch<T> {
-    /// `N + max_s n_r(s)` zeros.
-    fn new(n: usize, blocks: &[DenseBlock<T>]) -> Self {
+    /// `N + max_s n_r(s)` zeros, and what step S3′ adds.
+    fn new(st: &Structure, blocks: &[DenseBlock<T>]) -> Self {
         let rows = blocks.iter().map(|b| b.rows).max().unwrap_or(0);
-        Self::primed(vec![T::ZERO; n + rows])
+        let more = st.cut.as_ref().map_or(0, |c| c.work_len(st.n));
+        Self::primed(vec![T::ZERO; st.n + rows + more])
     }
 }
 
@@ -1036,7 +1180,9 @@ impl<T> SolveScratch<T> {
 impl<T: Real> NumericLdl<T> {
     /// The length of the work vector of Algorithm S.
     fn work_len(&self) -> usize {
-        self.shared.n + self.blocks.iter().map(|b| b.rows).max().unwrap_or(0)
+        let st = &self.shared;
+        let more = st.cut.as_ref().map_or(0, |c| c.work_len(st.n));
+        st.n + self.blocks.iter().map(|b| b.rows).max().unwrap_or(0) + more
     }
 }
 
@@ -1337,6 +1483,19 @@ type Workers = rayon::ThreadPool;
 #[cfg(not(feature = "parallel"))]
 enum Workers {}
 
+/// Step S3′ from this many stored entries below the top of the cut on.
+#[cfg(feature = "parallel")]
+const PAR_SOLVE: usize = 1 << 18;
+
+/// The threads [`SupernodalOptions::threads`] asks for (`0`: one per CPU).
+fn pool_size(threads: usize) -> usize {
+    if threads == 0 {
+        std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+    } else {
+        threads
+    }
+}
+
 /// The pool of `threads` threads (`0`: one per CPU), shared by every
 /// factorization of the process that asks for as many; `None` for one
 /// thread, and when the pool cannot be built (the sequential code runs:
@@ -1344,11 +1503,7 @@ enum Workers {}
 #[cfg(feature = "parallel")]
 fn workers(threads: usize) -> Option<Arc<Workers>> {
     static POOLS: Mutex<Vec<(usize, Arc<Workers>)>> = Mutex::new(Vec::new());
-    let p = if threads == 0 {
-        std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
-    } else {
-        threads
-    };
+    let p = pool_size(threads);
     if p <= 1 {
         return None;
     }
@@ -1749,6 +1904,227 @@ fn gather_dot<T: Real>(l: &[T], idx: &[u32], x: &[T], base: usize) -> T {
         tail += p * x[i as usize - base];
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
+}
+
+/// Step S3 for a supernode `s` of the top in step S3′ (the statements of
+/// the loop of [`KktSolver::solve`], kernel path of S0′ included): `y` is
+/// the whole vector, `gather` at least `n_r(s)` scalars.
+#[cfg(feature = "parallel")]
+fn backward_supernode<T: Real, K: DenseKernel<T>>(
+    kernel: &K,
+    numeric: &NumericLdl<T>,
+    s: usize,
+    y: &mut [T],
+    gather: &mut [T],
+    min_rows: usize,
+) {
+    let st = &numeric.shared;
+    let (s0, s1) = st.cols(s);
+    let nc = s1 - s0;
+    let blk = &numeric.blocks[s];
+    let nr = blk.rows;
+    let pat = st.pattern(s);
+    if nc == 1 {
+        let mut acc = T::ZERO;
+        for (&r, &l) in pat.iter().zip(&blk.data[1..]) {
+            acc += l * y[r as usize];
+        }
+        y[s0] -= acc;
+        return;
+    }
+    if nr >= min_rows {
+        // S0′, backward.
+        let g = &mut gather[..nr];
+        g[..nc].copy_from_slice(&y[s0..s1]);
+        for (gq, &r) in g[nc..].iter_mut().zip(pat) {
+            *gq = y[r as usize];
+        }
+        kernel.solve_unit_lower_t(blk, &[], g);
+        y[s0..s1].copy_from_slice(&g[..nc]);
+        return;
+    }
+    for j in (0..nc).rev() {
+        let col = &blk.data[j * nr..(j + 1) * nr];
+        let (ys, rest) = y.split_at(s1);
+        let inner = dot(&col[j + 1..nc], &ys[s0 + j + 1..]);
+        let outer = gather_dot(&col[nc..], pat, rest, s1);
+        y[s0 + j] -= inner + outer;
+    }
+}
+
+/// Step S3′: `false` when S3 is to run as written (one thread, no cut, no
+/// pool). `gather` is the work vector past `y`.
+#[cfg(feature = "parallel")]
+#[inline(never)]
+fn backward_on_threads<T: Real, K: DenseKernel<T>>(
+    kernel: &K,
+    threads: usize,
+    numeric: &NumericLdl<T>,
+    y: &mut [T],
+    gather: &mut [T],
+    min_rows: usize,
+) -> bool {
+    let st = &numeric.shared;
+    let Some(cut) = st.cut.as_ref() else {
+        return false;
+    };
+    let Some(pool) = workers(threads) else {
+        return false;
+    };
+    let n = st.n;
+    let more = cut.work_len(n);
+    let Some(own) = gather.len().checked_sub(more) else {
+        return false;
+    };
+    let (gather, rest) = gather.split_at_mut(own);
+    let (copy, areas) = rest.split_at_mut(n);
+    for &s in cut.top.iter().rev() {
+        backward_supernode(kernel, numeric, s as usize, y, gather, min_rows);
+    }
+    for &s in &cut.top {
+        let (s0, s1) = st.cols(s as usize);
+        copy[s0..s1].copy_from_slice(&y[s0..s1]);
+    }
+    let copy = &*copy;
+    pool.install(|| {
+        backward_tasks(
+            kernel, numeric, cut, &cut.tasks, y, 0, copy, areas, min_rows,
+        );
+    });
+    true
+}
+
+#[cfg(not(feature = "parallel"))]
+fn backward_on_threads<T: Real, K: DenseKernel<T>>(
+    _: &K,
+    _: usize,
+    _: &NumericLdl<T>,
+    _: &mut [T],
+    _: &mut [T],
+    _: usize,
+) -> bool {
+    false
+}
+
+/// The tasks `tasks` of step S3′, halved until one is left: `y` holds the
+/// entries from `base` on, up to the columns of the last task at least;
+/// `areas` one gather area of `cut.rows` scalars per task.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)] // the state of S3, and the two halves of the work
+fn backward_tasks<T: Real, K: DenseKernel<T>>(
+    kernel: &K,
+    numeric: &NumericLdl<T>,
+    cut: &Cut,
+    tasks: &[(u32, u32)],
+    y: &mut [T],
+    base: usize,
+    copy: &[T],
+    areas: &mut [T],
+    min_rows: usize,
+) {
+    let st = &numeric.shared;
+    if let [(a, b)] = *tasks {
+        let c0 = st.supernodes[a as usize] as usize;
+        let c1 = st.supernodes[b as usize] as usize;
+        let own = &mut y[c0 - base..c1 - base];
+        let g = &mut areas[..cut.rows];
+        for s in (a as usize..b as usize).rev() {
+            backward_in_task(kernel, numeric, s, own, c0, copy, g, min_rows);
+        }
+        return;
+    }
+    let mid = tasks.len() / 2;
+    let cm = st.supernodes[tasks[mid].0 as usize] as usize;
+    let (y_lo, y_hi) = y.split_at_mut(cm - base);
+    let (g_lo, g_hi) = areas.split_at_mut(mid * cut.rows);
+    rayon::join(
+        || {
+            backward_tasks(
+                kernel,
+                numeric,
+                cut,
+                &tasks[..mid],
+                y_lo,
+                base,
+                copy,
+                g_lo,
+                min_rows,
+            );
+        },
+        || {
+            backward_tasks(
+                kernel,
+                numeric,
+                cut,
+                &tasks[mid..],
+                y_hi,
+                cm,
+                copy,
+                g_hi,
+                min_rows,
+            );
+        },
+    );
+}
+
+/// Step S3 for the supernode `s` inside a task of S3′: `own` holds the
+/// columns `[c0, c0 + own.len())` of the task, `copy` the entries of the
+/// top (indexed as `y`), `g` at least `n_r(s)` scalars.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn backward_in_task<T: Real, K: DenseKernel<T>>(
+    kernel: &K,
+    numeric: &NumericLdl<T>,
+    s: usize,
+    own: &mut [T],
+    c0: usize,
+    copy: &[T],
+    g: &mut [T],
+    min_rows: usize,
+) {
+    let st = &numeric.shared;
+    let (s0, s1) = st.cols(s);
+    let nc = s1 - s0;
+    let blk = &numeric.blocks[s];
+    let nr = blk.rows;
+    let pat = st.pattern(s);
+    // The rows of the task come first in `R_s` (increasing).
+    let c1 = c0 + own.len();
+    let p = pat.partition_point(|&r| (r as usize) < c1);
+    if nc == 1 {
+        let l = &blk.data[1..];
+        let mut acc = T::ZERO;
+        for (&r, &l) in pat[..p].iter().zip(&l[..p]) {
+            acc += l * own[r as usize - c0];
+        }
+        for (&r, &l) in pat[p..].iter().zip(&l[p..]) {
+            acc += l * copy[r as usize];
+        }
+        own[s0 - c0] -= acc;
+        return;
+    }
+    let g = &mut g[..nr];
+    for (gq, &r) in g[nc..nc + p].iter_mut().zip(&pat[..p]) {
+        *gq = own[r as usize - c0];
+    }
+    for (gq, &r) in g[nc + p..].iter_mut().zip(&pat[p..]) {
+        *gq = copy[r as usize];
+    }
+    let ys = &mut own[s0 - c0..s1 - c0];
+    if nr >= min_rows {
+        // S0′, backward.
+        g[..nc].copy_from_slice(ys);
+        kernel.solve_unit_lower_t(blk, &[], g);
+        ys.copy_from_slice(&g[..nc]);
+        return;
+    }
+    for j in (0..nc).rev() {
+        let col = &blk.data[j * nr..(j + 1) * nr];
+        let inner = dot(&col[j + 1..nc], &ys[j + 1..]);
+        let outer = dot(&col[nc..], &g[nc..]);
+        ys[j] -= inner + outer;
+    }
 }
 
 /// What the solves of Algorithm S′ need of an `LBLᵀ` factor beyond the
@@ -2678,7 +3054,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
         // Algorithm N never sees the indefinite form (the dispatch above).
         let inertia = check_inertia(found, symbolic.form, n, || unreachable!("(S6)"))?;
         debug_assert_eq!(Some(inertia), symbolic.form.expected_inertia(n), "(S6)");
-        let scratch = scratch.unwrap_or_else(|| SolveScratch::new(n, &blocks));
+        let scratch = scratch.unwrap_or_else(|| SolveScratch::new(st, &blocks));
         Ok((
             NumericLdl {
                 blocks,
@@ -3021,7 +3397,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
             row_ptr[s + 1] = row_idx.len();
         }
         let perm = Perm::from_fwd(fwd_new).map_err(KktError::Structure)?;
-        let scratch = SolveScratch::new(n, &blocks);
+        let scratch = SolveScratch::new(st, &blocks);
         Ok((
             NumericLdl {
                 blocks,
@@ -3417,6 +3793,7 @@ impl<T: Real, K: DenseKernel<T>> KktSolver<T> for SupernodalLdl<T, K> {
         let shared = Arc::new(Structure {
             n,
             perm: perm.clone(),
+            cut: tree_cut(&bounds, &row_ptr, &row_idx, pool_size(self.opts.threads)),
             supernodes: bounds.clone(),
             row_ptr: row_ptr.clone(),
             row_idx: row_idx.clone(),
@@ -3554,37 +3931,46 @@ impl<T: Real, K: DenseKernel<T>> KktSolver<T> for SupernodalLdl<T, K> {
             *yk = *yk / dk;
         }
         // S3.
-        for s in (0..ns).rev() {
-            let (s0, s1) = st.cols(s);
-            let nc = s1 - s0;
-            let blk = &numeric.blocks[s];
-            let nr = blk.rows;
-            let pat = st.pattern(s);
-            if nc == 1 {
-                let mut acc = T::ZERO;
-                for (&r, &l) in pat.iter().zip(&blk.data[1..]) {
-                    acc += l * y[r as usize];
+        if !backward_on_threads(
+            &self.kernel,
+            self.opts.threads,
+            numeric,
+            y,
+            gather,
+            min_rows,
+        ) {
+            for s in (0..ns).rev() {
+                let (s0, s1) = st.cols(s);
+                let nc = s1 - s0;
+                let blk = &numeric.blocks[s];
+                let nr = blk.rows;
+                let pat = st.pattern(s);
+                if nc == 1 {
+                    let mut acc = T::ZERO;
+                    for (&r, &l) in pat.iter().zip(&blk.data[1..]) {
+                        acc += l * y[r as usize];
+                    }
+                    y[s0] -= acc;
+                    continue;
                 }
-                y[s0] -= acc;
-                continue;
-            }
-            if nr >= min_rows {
-                // S0′, backward.
-                let g = &mut gather[..nr];
-                g[..nc].copy_from_slice(&y[s0..s1]);
-                for (gq, &r) in g[nc..].iter_mut().zip(pat) {
-                    *gq = y[r as usize];
+                if nr >= min_rows {
+                    // S0′, backward.
+                    let g = &mut gather[..nr];
+                    g[..nc].copy_from_slice(&y[s0..s1]);
+                    for (gq, &r) in g[nc..].iter_mut().zip(pat) {
+                        *gq = y[r as usize];
+                    }
+                    self.kernel.solve_unit_lower_t(blk, &[], g);
+                    y[s0..s1].copy_from_slice(&g[..nc]);
+                    continue;
                 }
-                self.kernel.solve_unit_lower_t(blk, &[], g);
-                y[s0..s1].copy_from_slice(&g[..nc]);
-                continue;
-            }
-            for j in (0..nc).rev() {
-                let col = &blk.data[j * nr..(j + 1) * nr];
-                let (ys, rest) = y.split_at(s1);
-                let inner = dot(&col[j + 1..nc], &ys[s0 + j + 1..]);
-                let outer = gather_dot(&col[nc..], pat, rest, s1);
-                y[s0 + j] -= inner + outer;
+                for j in (0..nc).rev() {
+                    let col = &blk.data[j * nr..(j + 1) * nr];
+                    let (ys, rest) = y.split_at(s1);
+                    let inner = dot(&col[j + 1..nc], &ys[s0 + j + 1..]);
+                    let outer = gather_dot(&col[nc..], pat, rest, s1);
+                    y[s0 + j] -= inner + outer;
+                }
             }
         }
         for (&yk, &i) in y.iter().zip(fwd) {
@@ -4798,6 +5184,159 @@ mod tests {
         }
         fn solve_min_rows(&self) -> usize {
             1
+        }
+    }
+
+    /// `NaiveDense` with no block sent through the solve methods of the
+    /// trait: the loops of S1 and S3 everywhere.
+    #[cfg(feature = "parallel")]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct LoopKernel;
+
+    #[cfg(feature = "parallel")]
+    impl DenseKernel<f64> for LoopKernel {
+        fn potrf(&self, a: &mut DenseBlock<f64>) -> Result<(), crate::DenseError> {
+            NaiveDense.potrf(a)
+        }
+        fn sytrf(
+            &self,
+            a: &mut DenseBlock<f64>,
+            perm: &mut Perm,
+            pivot_2x2: &mut Vec<bool>,
+        ) -> Result<Inertia, crate::DenseError> {
+            NaiveDense.sytrf(a, perm, pivot_2x2)
+        }
+        fn trsm_lower(&self, l: &DenseBlock<f64>, b: &mut DenseBlock<f64>, transpose: bool) {
+            NaiveDense.trsm_lower(l, b, transpose);
+        }
+        fn gemm_sub(&self, a: &DenseBlock<f64>, b: &DenseBlock<f64>, c: &mut DenseBlock<f64>) {
+            NaiveDense.gemm_sub(a, b, c);
+        }
+        fn syrk_sub(&self, a: &DenseBlock<f64>, c: &mut DenseBlock<f64>) {
+            NaiveDense.syrk_sub(a, c);
+        }
+        fn name(&self) -> &'static str {
+            "loops"
+        }
+        fn solve_min_rows(&self) -> usize {
+            usize::MAX
+        }
+    }
+
+    /// Step S3′ and Algorithm C: two halves of 50 groups (20 leaves under
+    /// a block of 6 columns), each half under a border of its own and both
+    /// under a last one, so that the top holds the three borders and the
+    /// tasks come in two runs with a supernode of the top between them.
+    /// The solution on 2, 3, 8 and one-per-CPU threads is that of one
+    /// thread, bit for bit, on the three paths of S3 (the kernel of
+    /// `NaiveDense`, the provided methods, the loops), and the cut is a
+    /// partition of the supernodes.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_threads_solve_backwards_with_the_bits_of_one() {
+        let (halves, groups, leaves, block, border) = (2, 50, 20, 6, 80);
+        let group = leaves + block;
+        let half = groups * group + border;
+        let n = halves * half + border;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            f64::from(u32::try_from(seed % 2001).unwrap()) / 1000.0 - 1.0
+        };
+        let mut t = Vec::new();
+        for j in 0..n {
+            t.push((Row(idx32(j)), Col(idx32(j)), 900.0 + next()));
+            if j >= halves * half {
+                // The last border: dense.
+                for i in j + 1..n {
+                    t.push((Row(idx32(i)), Col(idx32(j)), next()));
+                }
+                continue;
+            }
+            let h0 = j / half * half;
+            let own = h0 + groups * group..h0 + half;
+            let below: Vec<usize> = if own.contains(&j) {
+                // The border of a half: dense.
+                (j + 1..own.end).collect()
+            } else {
+                // A leaf sees the block of its group; a column of the
+                // block, the rest of it.
+                let g0 = h0 + (j - h0) / group * group;
+                let b0 = g0 + leaves;
+                (j.max(b0 - 1) + 1..g0 + group).chain(own).collect()
+            };
+            for i in below.into_iter().chain(halves * half..n) {
+                t.push((Row(idx32(i)), Col(idx32(j)), next()));
+            }
+        }
+        let k = CscMatrix::from_triplets(n, n, &t).unwrap();
+        let opts = |threads| SupernodalOptions {
+            relax_zeros: 0,
+            supernodal_switch: 0.0,
+            threads,
+            ..SupernodalOptions::default()
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let b = rhs(n, 11);
+        let reference = {
+            let s = Naive::new(NaiveDense, opts(1));
+            let sym = s
+                .analyze(&k.pattern(), KktForm::NormalEquations, &Natural)
+                .unwrap();
+            assert!(sym.shared.cut.is_none());
+            let (num, _) = s.factorize(&sym, &k, Regularization::default()).unwrap();
+            let mut x = b.clone();
+            s.solve(&num, &mut x);
+            bits(&x)
+        };
+        for threads in [2, 3, 8, 0] {
+            let s = Naive::new(NaiveDense, opts(threads));
+            let sym = s
+                .analyze(&k.pattern(), KktForm::NormalEquations, &Natural)
+                .unwrap();
+            let (num, _) = s.factorize(&sym, &k, Regularization::default()).unwrap();
+            if pool_size(threads) > 1 {
+                // Algorithm C: the top and the tasks partition the supernodes.
+                let cut = num.shared.cut.as_ref().expect("the cut of Algorithm C");
+                assert!(cut.top.len() >= 3 && cut.tasks.len() >= 2, "{cut:?}");
+                let mut seen = vec![false; num.n_supernodes()];
+                for &s in &cut.top {
+                    assert!(!core::mem::replace(&mut seen[s as usize], true));
+                }
+                let mut end = 0;
+                let mut runs = 1;
+                for &(a, b) in &cut.tasks {
+                    assert!(end <= a && a < b);
+                    runs += usize::from(a > end && end > 0);
+                    end = b;
+                    for s in a..b {
+                        assert!(!core::mem::replace(&mut seen[s as usize], true));
+                    }
+                }
+                assert!(seen.iter().all(|&x| x));
+                assert!(runs >= 2, "{cut:?}");
+            }
+            let solve =
+                |x: &mut [f64], threads, path: usize| match path {
+                    0 => Naive::new(NaiveDense, opts(threads)).solve(&num, x),
+                    1 => SupernodalLdl::<f64, HookKernel>::new(HookKernel, opts(threads))
+                        .solve(&num, x),
+                    _ => SupernodalLdl::<f64, LoopKernel>::new(LoopKernel, opts(threads))
+                        .solve(&num, x),
+                };
+            for path in 0..3 {
+                let (mut one, mut many) = (b.clone(), b.clone());
+                solve(&mut one, 1, path);
+                solve(&mut many, threads, path);
+                assert_eq!(bits(&many), bits(&one), "{threads} threads, path {path}");
+                assert_eq!(bits(&one), reference, "{threads} threads, path {path}");
+                // Again with the same work vector.
+                let mut again = b.clone();
+                solve(&mut again, threads, path);
+                assert_eq!(bits(&again), reference);
+            }
         }
     }
 

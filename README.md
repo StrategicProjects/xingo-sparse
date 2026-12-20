@@ -168,8 +168,11 @@ The three programs in [`examples/`](examples/) run these end to end
   method almost all the work is in one dense supernode at the root, so
   this is where the threads go (pds-20, whole method, Apple M2 Pro: 46.1 s
   on one thread, 21.3 s on eight); the subtrees of the elimination tree
-  were measured too and gave nothing. The `LBLᵀ` path, the LU and the
-  solves stay sequential. Without the feature `threads` is ignored.
+  were measured too and gave nothing. The backward half of a solve runs
+  on the threads too, below the top of the supernodal tree, with the same
+  bits (ken-18: 6.1 → 5.7 s on eight). The `LBLᵀ` path, the LU and the
+  forward half of the solves stay sequential. Without the feature
+  `threads` is ignored.
 * Without both (`default-features = false`) the crate has no dependency at
   all: the containers, the LU with its updates and solves, the orderings,
   the scaling, the `KktSolver` trait with its regularization and

@@ -16,6 +16,19 @@ version may change the public API.
   receives thousands of small updates, which were sequential: pds-20
   20.7 → 16.4 s, pds-10 3.84 → 3.14 s, dfl001 3.65 → 3.22 s on 8 threads
   (Apple M2 Pro, time of the whole method).
+- `SupernodalLdl` with the feature `parallel`: the backward half of a solve
+  (`L̂ᵀ y = y`) runs on the threads below the top of the supernodal tree —
+  a supernode reads its ancestors and writes its own entries, so subtrees
+  are independent (step S3′; the cut of the tree is Algorithm C, computed
+  by `analyze` when `threads` is not 1). Same bits as one thread. It pays
+  where the factor is many small supernodes under a small top: ken-18
+  6.13 → 5.68 s and pds-20 16.4 → 15.9 s on 8 threads, the 14 Kennington
+  problems 32.1 → 31.2 s (36.1 → 34.2 s on 4); Netlib unchanged. The
+  forward half stays sequential: a row of the top receives the updates of
+  every column below it in increasing order, and the rounding makes that
+  order part of the result. `SupernodalOptions::threads` now documents the
+  solve too; with several threads the solve itself still allocates
+  nothing, but the thread pool it hands the tasks to may (invariant (L5)).
 
 ## [0.7.0] — 2026-12-19
 
