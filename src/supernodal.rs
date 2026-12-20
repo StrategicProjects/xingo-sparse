@@ -2604,7 +2604,14 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
         diag[i] = pw.tile.data[i + i * wa];
         two[i] = pw.two[i];
     }
-    core::mem::swap(&mut a.data, &mut next.data);
+    // Copied back, not swapped: a swap hands the block the buffer of the
+    // scratch, with the capacity of the largest block before it, for as
+    // long as the factor lives (348 MB held for 199 MB of blocks on an
+    // augmented system of 60 000 rows). The block shrinks when columns
+    // were delayed.
+    a.data.clear();
+    a.data.extend_from_slice(&next.data);
+    a.data.shrink_to_fit();
     a.rows = nrn;
     a.cols = wa;
     pw.cols.clear();

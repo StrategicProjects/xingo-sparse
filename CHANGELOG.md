@@ -23,6 +23,11 @@ version may change the public API.
   answer, and the same column reported when the pattern is deficient. The
   `LBLᵀ` factorization of an augmented system of 150 000 rows with a band:
   21.5 → 1.95 s; of 60 000 rows: 6.8 → 4.4 s.
+- Less memory on the `LBLᵀ` path: `NaiveDense::sytrf` factors in the block
+  it is given, with no working copy, and a pivoted block is copied back
+  instead of taking the buffer of the scratch (which left every block the
+  capacity of the largest one before it for the life of the factor). Peak
+  of the factorization with a root block of 3 587 columns: 948 → 700 MB.
 
 ## [0.7.1] — 2026-12-20
 

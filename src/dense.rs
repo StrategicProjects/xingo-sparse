@@ -67,7 +67,9 @@
 //! B5. Eliminate: `1×1` — `l_ik ← w_ik / w_kk` and `W ← W − l d lᵀ` on the
 //!     trailing block; `2×2` — `[l_ik, l_i,k+1] ← [w_ik, w_i,k+1] E⁻¹` and
 //!     `W ← W − [w_k w_k+1] E⁻¹ [w_k w_k+1]ᵀ`; advance `k` by 1 or 2.
-//! Each entry of the trailing block is written once per pivot, down its
+//! `W` is the lower triangle of `A` itself — no copy, and the output
+//! below is what the elimination leaves. Each entry of the trailing block
+//! is written once per pivot, down its
 //! column (until 0.7.1 the copy was the full symmetric matrix and every
 //! entry was written twice, the second time across the columns: 13.6 →
 //! 6.8 s on an `LBLᵀ` with a root block of 3 587 columns, the same bits —
@@ -468,20 +470,13 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
     ) -> Result<Inertia, DenseError> {
         let n = a.square()?;
         let alpha = bk_alpha::<T>();
-        // The working copy W, lower triangle only; the columns of L take
-        // the place of the eliminated ones.
-        let mut w = vec![T::ZERO; n * n];
-        for j in 0..n {
-            for i in j..n {
-                w[i + j * n] = a.get(i, j);
-            }
-        }
+        // W is the lower triangle of `a` itself: the columns of L take the
+        // place of the eliminated ones, the pivots stay on the diagonal
+        // and `e₂₁` of a 2×2 block in its slot (k + 1, k), which is where
+        // the output wants them. The upper triangle is not touched.
+        let w = &mut a.data[..];
         let mut fwd: Vec<usize> = (0..n).collect();
         let mut two = vec![false; n];
-        // `first[k]`: a 2×2 block starts at k.
-        let mut first = vec![false; n];
-        let mut diag = vec![T::ZERO; n];
-        let mut off = vec![T::ZERO; n];
         // The two columns of a 2×2 pivot before the division (B5).
         let (mut xs, mut ys) = (vec![T::ZERO; n], vec![T::ZERO; n]);
         // B4, for `k < r`, on the lower triangle.
@@ -528,17 +523,16 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
                 if !lt(akk * sigma, alpha * lambda * lambda) {
                     1
                 } else if !lt(w[r + r * n].abs(), alpha * sigma) {
-                    swap(&mut w, &mut fwd, k, r);
+                    swap(w, &mut fwd, k, r);
                     1
                 } else {
-                    swap(&mut w, &mut fwd, k + 1, r);
+                    swap(w, &mut fwd, k + 1, r);
                     2
                 }
             };
             // B5.
             if size == 1 {
                 let d = w[k + k * n];
-                diag[k] = d;
                 let (head, tail) = w.split_at_mut((k + 1) * n);
                 let lk = &mut head[k * n..];
                 if is_exact_zero(d) {
@@ -558,12 +552,8 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             } else {
                 let (e11, e21, e22) = (w[k + k * n], w[k + 1 + k * n], w[k + 1 + (k + 1) * n]);
                 let det = e11 * e22 - e21 * e21;
-                diag[k] = e11;
-                diag[k + 1] = e22;
-                off[k] = e21;
                 two[k] = true;
                 two[k + 1] = true;
-                first[k] = true;
                 let (head, tail) = w.split_at_mut((k + 2) * n);
                 let (lk, lk1) = head[k * n..].split_at_mut(n);
                 xs[k + 2..].copy_from_slice(&lk[k + 2..]);
@@ -581,18 +571,6 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
                     }
                 }
                 k += 2;
-            }
-        }
-        // Output.
-        for j in 0..n {
-            a.set(j, j, diag[j]);
-            for i in j + 1..n {
-                let v = if first[j] && i == j + 1 {
-                    off[j]
-                } else {
-                    w[i + j * n]
-                };
-                a.set(i, j, v);
             }
         }
         *perm = Perm::from_fwd(fwd.into_iter().map(crate::perm::idx32).collect())
