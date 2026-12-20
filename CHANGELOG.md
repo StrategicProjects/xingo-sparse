@@ -43,6 +43,11 @@ version may change the public API.
   system of 60 000 rows with a band (root of 3 587 columns): peak 800 →
   461 MB, 3.3 → 2.95 s on one thread and 1.8 s on eight; of 150 000 rows:
   1.85 → 0.9 s on eight.
+- `NaiveDense::sytrf` called inside a pool of `rayon` (feature `parallel`)
+  shares the large flushes of its panels among the threads of that pool;
+  `SupernodalLdl` calls it so for the blocks of 256 columns or more of the
+  `LBLᵀ` path. The same bits. On eight threads: 1.8 → 1.0 s with a root
+  block of 3 587 columns, 0.18 → 0.08 s with one of 1 898.
 
 ## [0.7.1] — 2026-12-20
 

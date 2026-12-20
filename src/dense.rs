@@ -95,6 +95,16 @@
 //! `1×1` pivots per pass: the column stays in the first-level cache and
 //! the panel in the second. A block whose every pivot swaps flushes at
 //! every pivot and costs what it did.
+//!
+//! *Threads.* In a flush the trailing columns are independent: each reads
+//! the columns of the panel and writes itself. With the feature
+//! `parallel`, a flush of `PAR_FLUSH` multiply-adds or more that runs
+//! inside a pool of `rayon` is shared among the threads of that pool, the
+//! columns handed out a few at a time; outside a pool, and for the
+//! columns brought up to date one at a time by B1 and B3, nothing
+//! changes. The same bits: the threads decide who computes a column, not
+//! what is computed. (The kernel takes no pool: it uses the one it is
+//! called in, which is how [`crate::SupernodalLdl`] asks for it.)
 //! Output in `A`: `B`'s diagonal on the diagonal, the off-diagonal of each
 //! `2×2` block at `(k + 1, k)` (where `L` has an implicit zero), `L` below;
 //! `pivot_2x2[k] = pivot_2x2[k + 1] = true` for a `2×2` block. The inertia
@@ -469,7 +479,19 @@ struct Pending {
 /// order on each entry; fewer passes over the column).
 fn apply_pending<T: Real>(w: &mut [T], n: usize, pend: &[Pending], raw: &[T], j: usize) {
     let (head, tail) = w.split_at_mut(j * n);
-    let col = &mut tail[j..n];
+    apply_to_column(head, n, pend, raw, j, &mut tail[j..n]);
+}
+
+/// [`apply_pending`] on `col`, rows `j..n` of column `j`, with `head` the
+/// columns before it (or those of the panel at least).
+fn apply_to_column<T: Real>(
+    head: &[T],
+    n: usize,
+    pend: &[Pending],
+    raw: &[T],
+    j: usize,
+    col: &mut [T],
+) {
     // Column `c` of `L`, rows `j..n`, and the multiplier `l_jc d_c`.
     let one = |c: usize| -> (&[T], T) {
         let l = &head[c * n + j..(c + 1) * n];
@@ -526,7 +548,15 @@ fn pending_entry<T: Real>(w: &[T], n: usize, pend: &[Pending], raw: &[T], r: usi
     v
 }
 
-/// Applies the panel to every column from `k` on and empties it.
+/// A flush on the threads from this many multiply-adds on (a size of
+/// work, not a numerical threshold).
+#[cfg(feature = "parallel")]
+const PAR_FLUSH: usize = 1 << 20;
+
+/// Applies the panel to every column from `k` on and empties it. The
+/// columns are independent — each reads the columns of the panel, before
+/// `k`, and writes itself — so inside a pool of `rayon` (feature
+/// `parallel`) a large flush is shared among its threads: the same bits.
 fn flush<T: Real>(
     w: &mut [T],
     n: usize,
@@ -535,9 +565,33 @@ fn flush<T: Real>(
     applied: &mut [usize],
     k: usize,
 ) {
-    for j in k..n {
-        apply_pending(w, n, &pend[applied[j]..], raw, j);
-        applied[j] = 0;
+    let (head, tail) = w.split_at_mut(k * n);
+    let one = |i: usize, col: &mut [T], done: &mut usize| {
+        let j = k + i;
+        apply_to_column(head, n, &pend[*done..], raw, j, &mut col[j..]);
+        *done = 0;
+    };
+    #[cfg(feature = "parallel")]
+    let shared = {
+        use rayon::prelude::*;
+        let rows = n - k;
+        let shared = rayon::current_thread_index().is_some()
+            && (rows * rows / 2).saturating_mul(pend.len()) >= PAR_FLUSH;
+        if shared {
+            tail.par_chunks_mut(n)
+                .zip(applied[k..].par_iter_mut())
+                .enumerate()
+                .with_min_len(4)
+                .for_each(|(i, (col, done))| one(i, col, done));
+        }
+        shared
+    };
+    #[cfg(not(feature = "parallel"))]
+    let shared = false;
+    if !shared {
+        for (i, (col, done)) in tail.chunks_mut(n).zip(&mut applied[k..]).enumerate() {
+            one(i, col, done);
+        }
     }
     pend.clear();
     raw.clear();
@@ -1710,6 +1764,61 @@ mod tests {
             pairs > 500 && swaps > 2000 && zeros > 20,
             "{pairs} {swaps} {zeros} of {cases}"
         );
+    }
+
+    /// Algorithm B, *Threads*: inside a pool of `rayon` the flushes are
+    /// shared among its threads, and `sytrf` returns the bits it returns
+    /// outside — on a block of 420 columns with a dominant diagonal (full
+    /// panels) and on one with a weak pivot every seventh column (swaps
+    /// and `2×2` pivots between the panels).
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn sytrf_in_a_pool_returns_the_bits_of_one_thread() {
+        let n = 420_usize;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            f64::from(u32::try_from(seed % 2_000_001).unwrap()) / 1_000_000.0 - 1.0
+        };
+        for weak in [false, true] {
+            let mut a = DenseBlock::zeros(n, n);
+            for j in 0..n {
+                for i in j..n {
+                    let v = next();
+                    a.set(
+                        i,
+                        j,
+                        if i == j && !(weak && j % 7 == 0) {
+                            v + 900.0
+                        } else {
+                            v
+                        },
+                    );
+                }
+            }
+            let run = |threads: Option<usize>| {
+                let mut f = a.clone();
+                let (mut p, mut two) = (Perm::identity(0), Vec::new());
+                let mut go = || NaiveDense.sytrf(&mut f, &mut p, &mut two).unwrap();
+                let inertia = match threads {
+                    Some(t) => rayon::ThreadPoolBuilder::new()
+                        .num_threads(t)
+                        .build()
+                        .unwrap()
+                        .install(go),
+                    None => go(),
+                };
+                let bits: Vec<u64> = f.data.iter().map(|x| x.to_bits()).collect();
+                (bits, p.fwd, two, inertia)
+            };
+            let one = run(None);
+            assert_eq!(one.2.iter().any(|&t| t), weak);
+            for threads in [2, 5] {
+                assert_eq!(run(Some(threads)), one, "{threads} threads, weak {weak}");
+            }
+        }
     }
 
     proptest! {

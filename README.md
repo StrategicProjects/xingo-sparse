@@ -172,8 +172,9 @@ The three programs in [`examples/`](examples/) run these end to end
   were measured too and gave nothing. The backward half of a solve runs
   on the threads too, below the top of the supernodal tree, with the same
   bits (ken-18: 6.1 → 5.7 s on eight). On the `LBLᵀ` path the updates
-  of a supernode run on the threads and the pivoting does not; the LU and
-  the forward half of the solves stay sequential. Without the feature
+  of a supernode and the dense pivoted factorization of its wide blocks
+  run on the threads, its solves do not; the LU and the forward half of
+  the solves stay sequential. Without the feature
   `threads` is ignored.
 * Without both (`default-features = false`) the crate has no dependency at
   all: the containers, the LU with its updates and solves, the orderings,

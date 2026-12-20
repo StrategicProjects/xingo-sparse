@@ -342,7 +342,11 @@
 //!     delayed columns receive none, M1): with `T > 1` threads and the
 //!     thresholds of N3b they are shared out in `4T` ranges, each task
 //!     applying to its range every update in the order of the list. No
-//!     bit changes. Steps M3–M6 stay on one thread.
+//!     bit changes. Of steps M3–M6 the threads take the `sytrf` of a tile
+//!     of `PAR_SYTRF_COLS` columns or more, which is called inside the
+//!     pool: the kernel shares the flushes of its panels among the
+//!     threads it runs in (Chapter 5.16, Algorithm B, *Threads*), with
+//!     the same bits; the rest stays on one thread.
 //! M3. [Pivot.] With `A₁₁` the diagonal block of the `w = nc + nd` active
 //!     columns: `P A₁₁ Pᵀ = L₁₁ B₁ L₁₁ᵀ` by `sytrf` on a copy. A `1×1`
 //!     pivot `d` with `|d| ≤ ζ m_j`, or a `2×2` block whose three entries
@@ -807,9 +811,10 @@ pub struct SupernodalOptions {
     /// M2 of the `LBLᵀ` path) and of the backward half of the solve (step
     /// S3′ of Algorithm S): `1` (the default) is sequential, `0` one per
     /// CPU. The factor and the solutions are the same for every value,
-    /// bit for bit. Ignored — sequential — without the feature `parallel`;
-    /// on the `LBLᵀ` path the pivoting (steps M3–M6) and the solves are
-    /// sequential.
+    /// bit for bit. Ignored — sequential — without the feature `parallel`.
+    /// On the `LBLᵀ` path the threads also take the dense pivoted
+    /// factorization of the wide blocks (`sytrf`, step M3); its solves
+    /// are sequential.
     pub threads: usize,
 }
 
@@ -1501,6 +1506,10 @@ fn scatter_col<T: Real>(a: &mut DenseBlock<T>, col: usize, r0: usize, r1: usize,
 /// update on. A size of work, not a numerical threshold (as the next one).
 #[cfg(feature = "parallel")]
 const PAR_TRAILING: usize = 1 << 20;
+/// Step M3 hands `sytrf` to the threads from this many columns of the
+/// tile on (the kernel decides flush by flush).
+#[cfg(feature = "parallel")]
+const PAR_SYTRF_COLS: usize = 256;
 /// Step N3b on several threads from this many multiply-adds of the updates
 /// of a supernode on.
 #[cfg(feature = "parallel")]
@@ -2292,6 +2301,7 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
     two: &mut [bool],
     pw: &mut PivotWork<T>,
     kernel: &K,
+    th: Option<&Threads<T>>,
 ) -> Result<Vec<DelayedCol<T>>, PivotError> {
     let nr0 = a.rows;
     let deg = nr0 - w;
@@ -2387,9 +2397,21 @@ fn pivot_block<T: Real, K: DenseKernel<T>>(
                     }
                 }
             }
-            kernel
-                .sytrf(tile, &mut pw.perm, &mut pw.two)
-                .expect("sytrf on a square tile");
+            // A wide tile is factored inside the pool: the kernel shares
+            // the flushes of its panels among the threads it runs in.
+            #[cfg(feature = "parallel")]
+            let got = match th {
+                Some(th) if wa >= PAR_SYTRF_COLS => th
+                    .pool
+                    .install(|| kernel.sytrf(tile, &mut pw.perm, &mut pw.two)),
+                _ => kernel.sytrf(tile, &mut pw.perm, &mut pw.two),
+            };
+            #[cfg(not(feature = "parallel"))]
+            let got = {
+                let _ = th;
+                kernel.sytrf(tile, &mut pw.perm, &mut pw.two)
+            };
+            got.expect("sytrf on a square tile");
             // The reference scale `m_i` of pivot i (step M3): its diagonal as
             // the block holds it, the scale it carries, and the terms
             // `l_ij b_j l_ij` of the pivots before it.
@@ -3353,7 +3375,6 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
         let mut inbox: Vec<Vec<DelayedCol<T>>> = (0..ns).map(|_| Vec::new()).collect();
         let mut loc = vec![NONE; n];
         let mut ws = Scratch::new();
-        #[cfg(feature = "parallel")]
         let pool = Threads::<T>::new(self.opts.threads);
         let mut pw = PivotWork::new();
         let mut cols: Vec<u32> = Vec::new();
@@ -3502,6 +3523,7 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                 &mut two[next..],
                 &mut pw,
                 &self.kernel,
+                pool.as_ref(),
             )
             .map_err(|e| match e {
                 PivotError::Zero(c) => KktError::ZeroPivot {
@@ -4533,6 +4555,7 @@ mod tests {
                 &mut two,
                 &mut pw,
                 &NaiveDense,
+                None,
             );
             assert!(out.is_ok_and(|d| d.is_empty()));
             (a, cols, diag, two)
