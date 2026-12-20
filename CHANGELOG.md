@@ -7,6 +7,17 @@ version may change the public API.
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-20
+
+The `LBLᵀ` path of `SupernodalLdl` (the unregularized augmented system and
+`KktForm::Indefinite`), faster and lighter: on an augmented system of
+60 000 rows with a band (root block of 3 587 columns, Apple M2 Pro) the
+factorization goes from 13.6 s and 946 MB to 3.0 s and 462 MB on one
+thread, and to 1.0 s on eight; on one of 150 000 rows, from 21.5 s to
+1.8 s and 0.9 s. No public item changes; every factor, permutation,
+inertia and solution of 0.7.1 is unchanged bit for bit, with any number of
+threads. No new `unsafe`.
+
 ### Changed
 
 - `NaiveDense::sytrf` (Bunch–Kaufman, the pivoting of the `LBLᵀ` path of
@@ -772,6 +783,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.7.2]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.2
 [0.7.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.1
 [0.7.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.0
 [0.6.3]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.3
