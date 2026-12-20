@@ -166,8 +166,9 @@ The three programs in [`examples/`](examples/) run these end to end
   number of threads: a panel is the work of one thread and does the same
   arithmetic as before. On the augmented systems of an interior-point
   method almost all the work is in one dense supernode at the root, so
-  this is where the threads go (pds-20, whole method, Apple M2 Pro: 46.1 s
-  on one thread, 21.3 s on eight); the subtrees of the elimination tree
+  this is where the threads go (pds-20, whole method, Apple M2 Pro: 44.7 s
+  on one thread, 15.9 s on eight with 0.7.1, which shares out all the
+  updates of a supernode by ranges of its columns); the subtrees of the elimination tree
   were measured too and gave nothing. The backward half of a solve runs
   on the threads too, below the top of the supernodal tree, with the same
   bits (ken-18: 6.1 → 5.7 s on eight). The `LBLᵀ` path, the LU and the

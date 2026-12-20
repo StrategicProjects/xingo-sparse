@@ -7,6 +7,14 @@ version may change the public API.
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-20
+
+More of `SupernodalLdl` on the threads of the feature `parallel`: all the
+updates of a supernode, and the backward half of the solves. No public item
+changes; with one thread, and without the feature, every factor and every
+solution of 0.7.0 is unchanged bit for bit, and so are they with any number
+of threads. No new `unsafe`.
+
 ### Changed
 
 - `SupernodalLdl` with the feature `parallel`: all the updates of a
@@ -722,6 +730,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.7.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.1
 [0.7.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.0
 [0.6.3]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.3
 [0.6.2]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.6.2
