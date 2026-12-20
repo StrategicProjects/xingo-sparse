@@ -175,7 +175,24 @@
 //! here were then Q5 37 %, Q4 22 %, Q3 6 %, Q7 5 % of the ordering. Every
 //! count of this graph (`len`, `elen`, `nv`, `deg`, `vw`, `hof`) was also
 //! tried in `u32`, as faer's port uses 32-bit indices: no change (1.008×,
-//! noise), so they stay `usize`.
+//! noise), so they stayed `usize` then.
+//!
+//! ## Memory (cycle OM1)
+//! On a graph of millions of nodes the counts are what the ordering
+//! weighs: seven arrays of 8 bytes per node. They are kept in 32 bits —
+//! every one is at most the number of nodes, below `2³¹` (the degree sum
+//! of step Q5 is clamped to `n` to be stored: step Q7 takes the least of
+//! it and a bound below `n`, so nothing changes); the stamp of step Q6 is
+//! restarted when it reaches `u32::MAX`, as the flag of step Q4. Only the
+//! positions `pe` stay `usize` (the workspace may pass `2³²` entries).
+//! Besides: without initial elements the input lists *are* the layout of
+//! the workspace, so the input vector becomes `iw` (grown exactly) instead
+//! of being copied; the input lists are freed as soon as they are read;
+//! and the pivot sequence is recorded only for step Q8′. Same pivots, same
+//! permutation (a hash of 286 orderings of AMD and COLAMD, before and
+//! after). Live bytes at the peak of `Amd` on an augmented system of
+//! 5.76 M nodes and 23 M entries, the caller's pattern (132 MB) included:
+//! 919 MB before, 650 MB after — 160 to 113 bytes per node.
 //!
 //! ## References
 //! Amestoy, Davis & Duff, "An approximate minimum degree ordering
@@ -195,6 +212,11 @@ const NONE: u32 = u32::MAX;
 /// Garbage collection marks the first entry of a live list with its owner
 /// and this bit (node indices are below it; see "Storage").
 const FLIP: u32 = 1 << 31;
+
+/// Where the stamp of step Q6 starts. The unit tests start it just below
+/// its restart, so that every one of them with three comparisons of
+/// lists crosses it.
+const MARK_START: u32 = if cfg!(test) { u32::MAX - 2 } else { 0 };
 
 /// Graphs at most this large are checked after every pivot in debug
 /// builds (the check costs `O(n²)`).
@@ -249,8 +271,8 @@ impl Arena {
     /// Sized for `n` variables and `total` nodes.
     fn new(n: usize, total: usize) -> Self {
         Self {
-            us: vec![0; 4 * total + 4 * n],
-            u: vec![NONE; 2 * total + 4 * n + 1 + n.max(1)],
+            us: vec![0; total],
+            u: vec![NONE; 5 * total + 8 * n + 1 + n.max(1)],
             b: vec![false; 2 * n],
         }
     }
@@ -272,18 +294,18 @@ struct Graph<'a> {
     iw: Vec<u32>,
     /// `pe[x]`, `len[x]`: the list of node `x` is `iw[pe[x]..pe[x] + len[x]]`.
     pe: &'a mut [usize],
-    len: &'a mut [usize],
+    len: &'a mut [u32],
     /// First unused position of `iw`.
     pfree: usize,
     /// Garbage collections so far (statistics of the tests).
     ncmpa: usize,
     /// `|E_i|`, the tail of the list of variable `i`.
-    elen: &'a mut [usize],
+    elen: &'a mut [u32],
     kind: Vec<Kind>,
     /// `|i|` of principal variables (`0` otherwise).
-    nv: &'a mut [usize],
+    nv: &'a mut [u32],
     /// Variables: `d̄_i`; elements: `|L_e|`.
-    deg: &'a mut [usize],
+    deg: &'a mut [u32],
     parent: &'a mut [u32],
     is_pivot: &'a mut [bool],
     head: &'a mut [u32],
@@ -299,16 +321,17 @@ struct Graph<'a> {
     wflg: u32,
     /// `|j|` of a live principal variable outside `L_p`, `0` for every
     /// other variable: the one-array test of step Q5's scan of `A_i`.
-    vw: &'a mut [usize],
-    mark: &'a mut [usize],
-    mark_cur: usize,
+    vw: &'a mut [u32],
+    mark: &'a mut [u32],
+    mark_cur: u32,
     hhead: &'a mut [u32],
     hnext: &'a mut [u32],
-    hof: &'a mut [usize],
+    hof: &'a mut [u32],
     aggressive: bool,
     previous_degree: bool,
     column_order: bool,
     /// Pivots in order of elimination.
+    /// (Kept only for step Q8′: the postorder of Q8 does not read it.)
     pivots: Vec<u32>,
     paranoid: bool,
 }
@@ -335,6 +358,15 @@ pub(crate) fn order(input: Input) -> Vec<u32> {
 #[inline]
 fn u(i: u32) -> usize {
     i as usize
+}
+
+/// A count stored in 32 bits ("Storage": every count the graph keeps is
+/// at most the number of nodes, which is below `2³¹`).
+#[inline]
+#[allow(clippy::cast_possible_truncation)] // bounded by the number of nodes, asserted in Q1
+fn c32(x: usize) -> u32 {
+    debug_assert!(x < u(FLIP), "a count above the number of nodes");
+    x as u32
 }
 
 #[inline]
@@ -364,13 +396,13 @@ impl<'a> Graph<'a> {
         assert!(total < u(FLIP), "the quotient graph has too many nodes");
         let (mut us, mut uu, mut bb) = (&mut arena.us[..], &mut arena.u[..], &mut arena.b[..]);
         let pe = take(&mut us, total);
-        let len = take(&mut us, total);
-        let elen = take(&mut us, n);
-        let nv = take(&mut us, n);
-        let deg = take(&mut us, total);
-        let vw = take(&mut us, n);
-        let mark = take(&mut us, total);
-        let hof = take(&mut us, n);
+        let len = take(&mut uu, total);
+        let elen = take(&mut uu, n);
+        let nv = take(&mut uu, n);
+        let deg = take(&mut uu, total);
+        let vw = take(&mut uu, n);
+        let mark = take(&mut uu, total);
+        let hof = take(&mut uu, n);
         let parent = take(&mut uu, total);
         let head = take(&mut uu, n + 1);
         let next = take(&mut uu, n);
@@ -380,6 +412,10 @@ impl<'a> Graph<'a> {
         let hnext = take(&mut uu, n);
         let is_pivot = take(&mut bb, n);
         let in_lp = take(&mut bb, n);
+        elen.fill(0);
+        deg.fill(0);
+        mark.fill(0);
+        hof.fill(0);
         nv.fill(1);
         vw.fill(1);
         w.fill(1);
@@ -391,27 +427,43 @@ impl<'a> Graph<'a> {
         let mut pfree = 0;
         for i in 0..n {
             pe[i] = pfree;
-            len[i] = adj_ptr[i + 1] - adj_ptr[i] + elen[i];
-            pfree += len[i];
+            len[i] = c32(adj_ptr[i + 1] - adj_ptr[i]) + elen[i];
+            pfree += u(len[i]);
         }
         for e in 0..ne {
             pe[n + e] = pfree;
-            len[n + e] = elem_ptr[e + 1] - elem_ptr[e];
-            pfree += len[n + e];
+            len[n + e] = c32(elem_ptr[e + 1] - elem_ptr[e]);
+            pfree += u(len[n + e]);
         }
         let iwlen = pfree + pfree / 5 + n + 1;
-        let mut iw = vec![0_u32; iwlen];
-        for i in 0..n {
-            let a = adj_ptr[i]..adj_ptr[i + 1];
-            iw[pe[i]..pe[i] + a.len()].copy_from_slice(&adj_idx[a]);
-        }
+        let iw = if ne == 0 {
+            // Without initial elements the lists `A_i` are laid out as
+            // the input has them: the input becomes the workspace, not a
+            // copy of it beside it.
+            debug_assert!((0..n).all(|i| pe[i] == adj_ptr[i]) && pfree == adj_idx.len());
+            let mut iw = adj_idx;
+            // (Exactly: an amortized growth would double it.)
+            iw.reserve_exact(iwlen - iw.len());
+            iw.resize(iwlen, 0);
+            iw
+        } else {
+            let mut iw = vec![0_u32; iwlen];
+            for i in 0..n {
+                let a = adj_ptr[i]..adj_ptr[i + 1];
+                iw[pe[i]..pe[i] + a.len()].copy_from_slice(&adj_idx[a]);
+            }
+            drop(adj_idx);
+            iw
+        };
+        drop(adj_ptr);
+        let mut iw = iw;
         // E_i oldest... newest = the initial elements in decreasing order
         // (the traversal of Q3 runs from the newest, i.e. increasing);
         // `hof` serves as the fill counter until the graph is built.
         for e in (0..ne).rev() {
             for &v in &elem_idx[elem_ptr[e]..elem_ptr[e + 1]] {
                 let v = u(v);
-                iw[pe[v] + len[v] - elen[v] + hof[v]] = idx32(n + e);
+                iw[pe[v] + u(len[v] - elen[v] + hof[v])] = idx32(n + e);
                 hof[v] += 1;
             }
         }
@@ -420,7 +472,7 @@ impl<'a> Graph<'a> {
         for e in 0..ne {
             let l = elem_ptr[e]..elem_ptr[e + 1];
             iw[pe[n + e]..pe[n + e] + l.len()].copy_from_slice(&elem_idx[l.clone()]);
-            deg[n + e] = l.len();
+            deg[n + e] = c32(l.len());
             if l.is_empty() {
                 kind[n + e] = Kind::Gone;
                 w[n + e] = 0;
@@ -428,6 +480,7 @@ impl<'a> Graph<'a> {
                 kind[n + e] = Kind::Elem;
             }
         }
+        drop((elem_ptr, elem_idx));
         let mut g = Self {
             n,
             iw,
@@ -453,14 +506,14 @@ impl<'a> Graph<'a> {
             wflg: 0,
             vw,
             mark,
-            mark_cur: 0,
+            mark_cur: MARK_START,
             hhead,
             hnext,
             hof,
             aggressive,
             previous_degree,
             column_order,
-            pivots: Vec::with_capacity(n),
+            pivots: Vec::with_capacity(if column_order { n } else { 0 }),
             paranoid: cfg!(debug_assertions) && n <= PARANOID_N,
         };
         for (i, &ex) in excluded.iter().enumerate() {
@@ -475,14 +528,14 @@ impl<'a> Graph<'a> {
             let from_elems: usize = g
                 .elems(i)
                 .iter()
-                .map(|&e| g.deg[u(e)].saturating_sub(1))
+                .map(|&e| u(g.deg[u(e)]).saturating_sub(1))
                 .sum();
-            let d = g.len[i] - ei + from_elems;
-            g.deg[i] = d.min(n - 1);
+            let d = u(g.len[i] - ei) + from_elems;
+            g.deg[i] = c32(d.min(n - 1));
         }
         let insert = |g: &mut Self, i: usize| {
             if g.kind[i] == Kind::Var {
-                g.list_insert(i, g.deg[i]);
+                g.list_insert(i, u(g.deg[i]));
             }
         };
         if column_order {
@@ -504,21 +557,21 @@ impl<'a> Graph<'a> {
     /// The list of node `x`.
     #[inline]
     fn list(&self, x: usize) -> &[u32] {
-        &self.iw[self.pe[x]..self.pe[x] + self.len[x]]
+        &self.iw[self.pe[x]..self.pe[x] + u(self.len[x])]
     }
 
     /// `E_i`, oldest first.
     #[inline]
     fn elems(&self, i: usize) -> &[u32] {
         let l = self.list(i);
-        &l[l.len() - self.elen[i]..]
+        &l[l.len() - u(self.elen[i])..]
     }
 
     /// `A_i`.
     #[inline]
     fn vars(&self, i: usize) -> &[u32] {
         let l = self.list(i);
-        &l[..l.len() - self.elen[i]]
+        &l[..l.len() - u(self.elen[i])]
     }
 
     fn list_insert(&mut self, i: usize, d: usize) {
@@ -534,7 +587,7 @@ impl<'a> Graph<'a> {
     fn list_remove(&mut self, i: usize) {
         let (p, x) = (self.prev[i], self.next[i]);
         if p == NONE {
-            self.head[self.deg[i]] = x;
+            self.head[u(self.deg[i])] = x;
         } else {
             self.next[u(p)] = x;
         }
@@ -552,7 +605,7 @@ impl<'a> Graph<'a> {
         }
         let p = u(self.head[self.mindeg]);
         self.list_remove(p);
-        self.nel += self.nv[p];
+        self.nel += u(self.nv[p]);
         p
     }
 
@@ -590,7 +643,7 @@ impl<'a> Graph<'a> {
                 self.iw[pdst] = idx32(self.pe[x]);
                 self.pe[x] = pdst;
                 pdst += 1;
-                let rest = self.len[x] - 1;
+                let rest = u(self.len[x]) - 1;
                 self.iw.copy_within(psrc..psrc + rest, pdst);
                 psrc += rest;
                 pdst += rest;
@@ -602,12 +655,14 @@ impl<'a> Graph<'a> {
     /// Steps Q3–Q7 for the pivot `p`.
     fn eliminate(&mut self, p: usize) {
         self.is_pivot[p] = true;
-        self.pivots.push(idx32(p));
+        if self.column_order {
+            self.pivots.push(idx32(p));
+        }
         self.in_lp[p] = true;
         self.vw[p] = 0;
         let (pme1, pme2, mut dk) = self.new_element(p);
         self.set_differences(pme1, pme2);
-        let mut nvp = self.nv[p];
+        let mut nvp = u(self.nv[p]);
         for q in pme1..pme2 {
             let i = u(self.iw[q]);
             if let Some(w) = self.update_degree(i, p) {
@@ -617,7 +672,7 @@ impl<'a> Graph<'a> {
                 self.nel += w;
             }
         }
-        self.deg[p] = dk;
+        self.deg[p] = c32(dk);
         self.supervariables(pme1, pme2);
         // Q7. Finalize: L_p compacted in place to its principal variables.
         let mut kept = pme1;
@@ -625,8 +680,9 @@ impl<'a> Graph<'a> {
             let i = u(self.iw[q]);
             self.in_lp[i] = false;
             if self.kind[i] == Kind::Var && self.nv[i] > 0 {
-                let d = (self.deg[i] + dk - self.nv[i]).min(self.n - self.nel - self.nv[i]);
-                self.deg[i] = d;
+                let nvi = u(self.nv[i]);
+                let d = (u(self.deg[i]) + dk - nvi).min(self.n - self.nel - nvi);
+                self.deg[i] = c32(d);
                 self.list_insert(i, d);
                 self.mindeg = self.mindeg.min(d);
                 self.vw[i] = self.nv[i];
@@ -635,13 +691,13 @@ impl<'a> Graph<'a> {
             }
         }
         self.in_lp[p] = false;
-        self.nv[p] = nvp;
+        self.nv[p] = c32(nvp);
         if kept == pme1 {
             self.kind[p] = Kind::Gone;
             self.w[p] = 0;
         }
         self.pe[p] = pme1;
-        self.len[p] = kept - pme1;
+        self.len[p] = c32(kept - pme1);
         self.pfree = kept;
     }
 
@@ -650,17 +706,17 @@ impl<'a> Graph<'a> {
     fn new_element(&mut self, p: usize) -> (usize, usize, usize) {
         // Room for the upper bound of |L_p| (garbage collection moves the
         // lists, so the positions are read afterwards).
-        let bound = self.len[p] - self.elen[p]
+        let bound = u(self.len[p] - self.elen[p])
             + self
                 .elems(p)
                 .iter()
                 .filter(|&&e| self.kind[u(e)] == Kind::Elem)
-                .map(|&e| self.len[u(e)])
+                .map(|&e| u(self.len[u(e)]))
                 .sum::<usize>();
         self.ensure(bound);
         let pme1 = self.pfree;
-        let (lp0, lp1) = (self.pe[p], self.pe[p] + self.len[p]);
-        let split = lp1 - self.elen[p];
+        let (lp0, lp1) = (self.pe[p], self.pe[p] + u(self.len[p]));
+        let split = lp1 - u(self.elen[p]);
         let mut dk = 0;
         // E_p holds the newest elements last (Q5 appends p): AMD visits
         // them newest first; COLAMD visits the initial rows first (in
@@ -702,7 +758,7 @@ impl<'a> Graph<'a> {
             return 0;
         }
         let mut dk = 0;
-        for q in self.pe[e]..self.pe[e] + self.len[e] {
+        for q in self.pe[e]..self.pe[e] + u(self.len[e]) {
             let j = self.iw[q];
             dk += self.add_to_lp(u(j));
         }
@@ -727,7 +783,7 @@ impl<'a> Graph<'a> {
         self.iw[self.pfree] = idx32(j);
         self.pfree += 1;
         self.list_remove(j);
-        self.nv[j]
+        u(self.nv[j])
     }
 
     /// Step Q4 over `L_p = iw[pme1..pme2]`.
@@ -760,9 +816,9 @@ impl<'a> Graph<'a> {
         );
         for &i in &iw[pme1..pme2] {
             let i = u(i);
-            let nvi = idx32(nv[i]);
-            let end = pe[i] + len[i];
-            for &e in &iw[end - elen[i]..end] {
+            let nvi = nv[i];
+            let end = pe[i] + u(len[i]);
+            for &e in &iw[end - u(elen[i])..end] {
                 let e = u(e);
                 let mut we = w[e];
                 if we == 0 {
@@ -770,7 +826,7 @@ impl<'a> Graph<'a> {
                 }
                 debug_assert_eq!(self.kind[e], Kind::Elem);
                 if we < wflg {
-                    we = idx32(deg[e]) + wflg;
+                    we = deg[e] + wflg;
                 }
                 w[e] = we.saturating_sub(nvi).max(wflg);
             }
@@ -782,8 +838,8 @@ impl<'a> Graph<'a> {
     fn update_degree(&mut self, i: usize, p: usize) -> Option<usize> {
         // Compacted in place: A_i first, then E_i (old order), then p.
         let base = self.pe[i];
-        let old_len = self.len[i];
-        let split = old_len - self.elen[i];
+        let old_len = u(self.len[i]);
+        let split = old_len - u(self.elen[i]);
         let mut d = 0_usize;
         let mut h = 0_usize;
         let mut w = 0;
@@ -804,7 +860,7 @@ impl<'a> Graph<'a> {
                     self.kind[ju] == Kind::Var && self.nv[ju] > 0 && !self.in_lp[ju]
                 );
                 if wj > 0 {
-                    d += wj;
+                    d += u(wj);
                     list[w] = j;
                     w += 1;
                     h = h.wrapping_add(ju);
@@ -838,7 +894,7 @@ impl<'a> Graph<'a> {
         }
         if w == 0 {
             // Only p: indistinguishable from the pivot.
-            let weight = self.nv[i];
+            let weight = u(self.nv[i]);
             self.kind[i] = Kind::Gone;
             self.parent[i] = idx32(p);
             self.nv[i] = 0;
@@ -860,15 +916,19 @@ impl<'a> Graph<'a> {
             self.pfree += w + 1;
         }
         self.iw[self.pe[i] + w] = idx32(p);
-        self.len[i] = w + 1;
+        self.len[i] = c32(w + 1);
+        // The sum is clamped to `n` to be stored: step Q7 takes the least
+        // of it (plus a nonnegative term) and a bound below `n`, so the
+        // degree that results is the same.
+        let d = c32(d.min(self.n));
         self.deg[i] = if self.previous_degree {
             self.deg[i].min(d)
         } else {
             d
         };
-        self.elen[i] = w + 1 - n_vars;
+        self.elen[i] = c32(w + 1 - n_vars);
         let b = h % self.n;
-        self.hof[i] = b;
+        self.hof[i] = c32(b);
         self.hnext[i] = self.hhead[b];
         self.hhead[b] = idx32(i);
         None
@@ -881,7 +941,7 @@ impl<'a> Graph<'a> {
             if self.kind[i] != Kind::Var || self.nv[i] == 0 {
                 continue;
             }
-            let b = self.hof[i];
+            let b = u(self.hof[i]);
             let mut x = self.hhead[b];
             if x == NONE {
                 continue;
@@ -889,8 +949,13 @@ impl<'a> Graph<'a> {
             self.hhead[b] = NONE;
             while x != NONE && self.hnext[u(x)] != NONE {
                 let xu = u(x);
+                if self.mark_cur == u32::MAX {
+                    // Restart the stamps (as `wflg` in step Q4).
+                    self.mark.fill(0);
+                    self.mark_cur = 0;
+                }
                 self.mark_cur += 1;
-                let (px, lx) = (self.pe[xu], self.len[xu]);
+                let (px, lx) = (self.pe[xu], u(self.len[xu]));
                 for r in px..px + lx - 1 {
                     let v = u(self.iw[r]);
                     self.mark[v] = self.mark_cur;
@@ -899,7 +964,7 @@ impl<'a> Graph<'a> {
                 let mut y = self.hnext[xu];
                 while y != NONE {
                     let yu = u(y);
-                    let (py, ly) = (self.pe[yu], self.len[yu]);
+                    let (py, ly) = (self.pe[yu], u(self.len[yu]));
                     let same = ly == lx
                         && self.elen[yu] == self.elen[xu]
                         && self.iw[py..py + ly - 1]
@@ -999,10 +1064,10 @@ impl<'a> Graph<'a> {
             if self.len[x] == 0 {
                 continue;
             }
-            if self.pe[x] + self.len[x] > self.pfree {
+            if self.pe[x] + u(self.len[x]) > self.pfree {
                 return Err(format!("(Storage): list of {x} beyond pfree"));
             }
-            for slot in &mut owner[self.pe[x]..self.pe[x] + self.len[x]] {
+            for slot in &mut owner[self.pe[x]..self.pe[x] + u(self.len[x])] {
                 if *slot != NONE {
                     return Err(format!("(Storage): lists of {} and {x} overlap", *slot));
                 }
@@ -1018,7 +1083,7 @@ impl<'a> Graph<'a> {
                 if listed[xu] || self.kind[xu] != Kind::Var || self.nv[xu] == 0 {
                     return Err(format!("(Q1): node {xu} wrongly listed"));
                 }
-                if self.deg[xu] != d {
+                if u(self.deg[xu]) != d {
                     return Err(format!(
                         "(Q1): node {xu} in list {d}, degree {}",
                         self.deg[xu]
@@ -1037,7 +1102,7 @@ impl<'a> Graph<'a> {
                 ));
             }
             if principal {
-                live += self.nv[i];
+                live += u(self.nv[i]);
             }
         }
         // (Q3)
@@ -1053,9 +1118,9 @@ impl<'a> Graph<'a> {
                         .list(e)
                         .iter()
                         .filter(|&&j| alive(u(j)))
-                        .map(|&j| self.nv[u(j)])
+                        .map(|&j| u(self.nv[u(j)]))
                         .sum();
-                    if w != self.deg[e] {
+                    if w != u(self.deg[e]) {
                         return Err(format!("(Q2): element {e} weight {} ≠ {w}", self.deg[e]));
                     }
                 }
@@ -1070,7 +1135,7 @@ impl<'a> Graph<'a> {
             let mut visit = |j: usize, seen: &mut Vec<bool>| {
                 if alive(j) && !seen[j] {
                     seen[j] = true;
-                    exact += self.nv[j];
+                    exact += u(self.nv[j]);
                 }
             };
             for &e in self.elems(i) {
@@ -1083,7 +1148,7 @@ impl<'a> Graph<'a> {
             for &j in self.vars(i) {
                 visit(u(j), &mut seen);
             }
-            if self.deg[i] < exact {
+            if u(self.deg[i]) < exact {
                 return Err(format!("(Q4): d̄_{i} = {} < exact {exact}", self.deg[i]));
             }
         }

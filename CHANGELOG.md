@@ -7,6 +7,16 @@ version may change the public API.
 
 ## [Unreleased]
 
+### Changed
+
+- `Amd` and `Colamd` use less memory: the counts of the quotient graph are
+  kept in 32 bits, the input lists become the workspace instead of being
+  copied (AMD without step A2′), and the graph given to step A2′ is not
+  kept beside the reduced one. On an augmented system of 5.76 M nodes and
+  23 M entries, the live bytes at the peak of `Amd::order` go from 919 MB
+  to 650 MB (the caller's pattern, 132 MB, included). The permutations
+  are the same.
+
 ## [0.7.2] — 2026-12-20
 
 The `LBLᵀ` path of `SupernodalLdl` (the unregularized augmented system and

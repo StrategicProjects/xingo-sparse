@@ -458,6 +458,9 @@ impl Amd {
             .collect();
         // A2′.
         if let Some(pre) = prelude(&adj_ptr, &adj_idx, &excluded, work) {
+            // The engine works on the graph of the rest: the whole one is
+            // not kept beside it.
+            drop((adj_ptr, adj_idx));
             let mut fwd = pre.first;
             fwd.extend(qgraph::order(Input {
                 n,
