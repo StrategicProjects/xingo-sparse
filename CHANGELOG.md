@@ -7,6 +7,8 @@ version may change the public API.
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-20
+
 ### Changed
 
 - `Amd` and `Colamd` use less memory: the counts of the quotient graph are
@@ -793,6 +795,7 @@ the LU's absolute pivot tolerance declares unscaled tiny columns singular;
 `solve` allocates once per factor on first use; `Triplets::to_csc` does
 not store exact-zero sums.
 
+[0.7.3]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.3
 [0.7.2]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.2
 [0.7.1]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.1
 [0.7.0]: https://github.com/StrategicProjects/xingo-sparse/releases/tag/v0.7.0
