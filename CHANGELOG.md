@@ -16,6 +16,13 @@ version may change the public API.
   (the old code is kept as the oracle of a test). An `LBLᵀ` factorization
   with a root block of 3 587 columns: 13.6 → 6.8 s; one of 1 898: 0.96 →
   0.33 s (Apple M2 Pro).
+- The structural check of the `LBLᵀ` path (step M7, the maximum matching)
+  starts from a paired assignment — a column without a diagonal entry and
+  a free neighbour take each other's row — before MC21's augmenting paths,
+  which were left one path per dual row of an augmented system. The same
+  answer, and the same column reported when the pattern is deficient. The
+  `LBLᵀ` factorization of an augmented system of 150 000 rows with a band:
+  21.5 → 1.95 s; of 60 000 rows: 6.8 → 4.4 s.
 
 ## [0.7.1] — 2026-12-20
 

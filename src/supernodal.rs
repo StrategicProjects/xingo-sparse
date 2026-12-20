@@ -449,8 +449,19 @@
 //!     structurally singular (557 of 557 in 20 000 cases), and so is a raw
 //!     Netlib `A` with more rows than columns. Why last: an error M3 or N6
 //!     already reports keeps its kind and its row, and a factor that passes
-//!     is the factor of 0.4.0, bit for bit. `O(N · nnz)` in the worst case,
-//!     about linear in practice.
+//!     is the factor of 0.4.0, bit for bit. `O(N · nnz)` in the worst case.
+//!     *The assignment the paths start from.* With MC21's cheap assignment
+//!     alone (each column takes the first free row of its list) the columns
+//!     of `D` take their diagonals and every dual column needs an
+//!     augmenting path: 2.4 s of a factorization of 6.8 s on an augmented
+//!     system of 60 000 rows with a band. So the matching is first looked
+//!     for from a *paired* assignment — a column without a diagonal entry
+//!     and a neighbour, both still free as row and as column, take each
+//!     other's row; then the free diagonals — which leaves the paths only
+//!     the columns the pairing missed. Whether the matching is perfect
+//!     does not depend on where it starts; when it is not, the matching is
+//!     redone from the cheap assignment alone, so that the column reported
+//!     is the one MC21 reports.
 //! Then steps N4–N6 as before (`e₂₁` is an entry of `Δ`: `ê₂₁ = e₂₁ /
 //! (s_k s_{k+1})`; the inertia counts `+1 −1` for a `2×2` block with
 //! `det E < 0`, step K4; for [`KktForm::Indefinite`] N6 returns the count
@@ -2741,11 +2752,25 @@ fn update_lblt_scalar<T: Real>(
 /// means `K` is structurally singular: its determinant is the zero
 /// polynomial in the entries, so `K` is singular whatever their values.
 /// Depth-first augmenting paths with lookahead after a cheap assignment
-/// (Duff 1981, MC21), iterative; `O(N · nnz)` in the worst case.
+/// (Duff 1981, MC21), iterative; `O(N · nnz)` in the worst case. The
+/// answer is the one of the cheap assignment alone; the paired one of step
+/// M7 only finds sooner that there is nothing to report.
 fn structural_deficiency<T: Real>(k: &CscMatrix<T>) -> Option<usize> {
     let n = k.n_rows;
-    let none = usize::MAX;
-    // The adjacency of the symmetric pattern (nonzero entries only).
+    let (ptr, adj) = symmetric_adjacency(k);
+    // A perfect matching exists or not whatever the assignment it is
+    // looked for from: first from the paired one, which leaves few columns
+    // to the augmenting paths on an augmented system; only a deficient
+    // pattern is matched again from the cheap one alone, for the column
+    // MC21 reports.
+    unmatched_column(n, &ptr, &adj, true)?;
+    unmatched_column(n, &ptr, &adj, false)
+}
+
+/// The adjacency of the symmetric pattern of `K`, both triangles, nonzero
+/// entries only: the rows of column `j` are `adj[ptr[j]..ptr[j + 1]]`.
+fn symmetric_adjacency<T: Real>(k: &CscMatrix<T>) -> (Vec<usize>, Vec<usize>) {
+    let n = k.n_rows;
     let mut ptr = vec![0_usize; n + 1];
     for j in 0..n {
         for p in k.col_ptr[j]..k.col_ptr[j + 1] {
@@ -2778,10 +2803,45 @@ fn structural_deficiency<T: Real>(k: &CscMatrix<T>) -> Option<usize> {
             }
         }
     }
+    (ptr, adj)
+}
+
+/// A column left unmatched by a maximum matching of the bipartite graph
+/// `adj` (CSR by column, `ptr`), `None` when the matching is perfect: the
+/// cheap assignment — after the paired one when `paired` — and the
+/// depth-first augmenting paths with lookahead of MC21.
+fn unmatched_column(n: usize, ptr: &[usize], adj: &[usize], paired: bool) -> Option<usize> {
+    let none = usize::MAX;
     // row_of[j]: the row matched to column j; col_of[i]: the column of row i.
     let mut row_of = vec![none; n];
     let mut col_of = vec![none; n];
+    if paired {
+        // A column without a diagonal entry and a neighbour `i`, both free
+        // as rows and as columns, take each other's row (the entry and
+        // its mirror); then the diagonals that are left.
+        for j in 0..n {
+            let nb = &adj[ptr[j]..ptr[j + 1]];
+            if row_of[j] != none || col_of[j] != none || nb.contains(&j) {
+                continue;
+            }
+            if let Some(&i) = nb.iter().find(|&&i| row_of[i] == none && col_of[i] == none) {
+                row_of[j] = i;
+                col_of[i] = j;
+                row_of[i] = j;
+                col_of[j] = i;
+            }
+        }
+        for j in 0..n {
+            if row_of[j] == none && col_of[j] == none && adj[ptr[j]..ptr[j + 1]].contains(&j) {
+                row_of[j] = j;
+                col_of[j] = j;
+            }
+        }
+    }
     for j in 0..n {
+        if row_of[j] != none {
+            continue;
+        }
         if let Some(&i) = adj[ptr[j]..ptr[j + 1]].iter().find(|&&i| col_of[i] == none) {
             row_of[j] = i;
             col_of[i] = j;
@@ -5034,6 +5094,58 @@ mod tests {
                 got.map(|(_, i)| i)
             );
         }
+    }
+
+    /// Step M7: the matching that starts from the paired assignment is
+    /// perfect exactly when the one from the cheap assignment alone is —
+    /// on augmented systems (full rank, deficient, with zero entries of
+    /// `D`) and on arbitrary symmetric patterns; both kinds are met.
+    #[test]
+    fn the_paired_assignment_decides_as_the_cheap_one() {
+        let (mut perfect, mut deficient) = (0, 0);
+        let mut check = |k: &CscMatrix<f64>| {
+            let (ptr, adj) = symmetric_adjacency(k);
+            let n = k.n_rows;
+            let cheap = unmatched_column(n, &ptr, &adj, false);
+            let paired = unmatched_column(n, &ptr, &adj, true);
+            assert_eq!(cheap.is_some(), paired.is_some());
+            assert_eq!(structural_deficiency(k), cheap);
+            if cheap.is_some() {
+                deficient += 1;
+            } else {
+                perfect += 1;
+            }
+        };
+        let mut seed = 0x51ab_u64;
+        let mut below = |k: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (k as u64)).unwrap()
+        };
+        for case in 0..600_u64 {
+            let m = 2 + below(14);
+            let n = m + below(3);
+            let spread = [0.0, 4.0, 9.0][below(3)];
+            let (aug, _, _) = kkt(m, n, spread, case.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            check(&aug);
+            // A symmetric pattern with holes on the diagonal (lower
+            // triangle).
+            let size = 2 + below(30);
+            let mut t = Vec::new();
+            for j in 0..size {
+                if below(3) == 0 {
+                    t.push((Row::from_usize(j), Col::from_usize(j), 1.0));
+                }
+                for i in j + 1..size {
+                    if below(size) < 2 {
+                        t.push((Row::from_usize(i), Col::from_usize(j), 1.0));
+                    }
+                }
+            }
+            check(&CscMatrix::from_triplets(size, size, &t).unwrap());
+        }
+        assert!(perfect > 100 && deficient > 100, "{perfect} {deficient}");
     }
 
     /// Step M7: the singular systems of `random_kkt_systems` the numerical
