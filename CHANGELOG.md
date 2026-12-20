@@ -7,6 +7,16 @@ version may change the public API.
 
 ## [Unreleased]
 
+### Changed
+
+- `NaiveDense::sytrf` (Bunch–Kaufman, the pivoting of the `LBLᵀ` path of
+  `SupernodalLdl`) works on the lower triangle, with `L` in the place of
+  the eliminated columns, instead of a full symmetric copy written twice
+  and a separate `L`. The same factor, permutation and inertia, bit for bit
+  (the old code is kept as the oracle of a test). An `LBLᵀ` factorization
+  with a root block of 3 587 columns: 13.6 → 6.8 s; one of 1 898: 0.96 →
+  0.33 s (Apple M2 Pro).
+
 ## [0.7.1] — 2026-12-20
 
 More of `SupernodalLdl` on the threads of the feature `parallel`: all the

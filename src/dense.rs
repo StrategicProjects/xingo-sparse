@@ -49,7 +49,8 @@
 //! as before.
 //!
 //! ## Algorithm B (`sytrf`, Bunch–Kaufman partial pivoting)
-//! On a working copy `W` of the symmetric matrix, `k ← 0`; while `k < n`:
+//! On a working copy `W` of the symmetric matrix — its lower triangle; the
+//! entry `w_ij` with `i < j` below is `w_ji` — `k ← 0`; while `k < n`:
 //! B1. `λ ← max_{i>k} |w_ik|`, `r` its first row index. If `λ = 0`, the
 //!     column is already eliminated: a `1×1` pivot `w_kk` (possibly zero).
 //! B2. Else if `|w_kk| ≥ α λ`: `1×1` pivot at `k`.
@@ -58,10 +59,20 @@
 //!     `1×1` pivot; else swap `r` into position `k + 1` and take the `2×2`
 //!     pivot `E = W[k..k+2, k..k+2]`.
 //! B4. A swap exchanges rows and columns of `W`, the rows of the computed
-//!     columns of `L`, and the entries of `P`.
+//!     columns of `L`, and the entries of `P`. On the triangle, for `k <
+//!     r`: the rows `k` and `r` of the columns before `k` (those of `L`
+//!     among them, which take the place of the eliminated columns of
+//!     `W`), the two diagonal entries, `w_ik ↔ w_ri` for `k < i < r`, and
+//!     `w_ik ↔ w_ir` for `i > r`; `w_rk` stays.
 //! B5. Eliminate: `1×1` — `l_ik ← w_ik / w_kk` and `W ← W − l d lᵀ` on the
 //!     trailing block; `2×2` — `[l_ik, l_i,k+1] ← [w_ik, w_i,k+1] E⁻¹` and
 //!     `W ← W − [w_k w_k+1] E⁻¹ [w_k w_k+1]ᵀ`; advance `k` by 1 or 2.
+//! Each entry of the trailing block is written once per pivot, down its
+//! column (until 0.7.1 the copy was the full symmetric matrix and every
+//! entry was written twice, the second time across the columns: 13.6 →
+//! 6.8 s on an `LBLᵀ` with a root block of 3 587 columns, the same bits —
+//! the test `sytrf_returns_the_bits_of_the_reference` keeps the old code
+//! as its oracle).
 //! Output in `A`: `B`'s diagonal on the diagonal, the off-diagonal of each
 //! `2×2` block at `(k + 1, k)` (where `L` has an implicit zero), `L` below;
 //! `pivot_2x2[k] = pivot_2x2[k + 1] = true` for a `2×2` block. The inertia
@@ -457,33 +468,36 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
     ) -> Result<Inertia, DenseError> {
         let n = a.square()?;
         let alpha = bk_alpha::<T>();
-        // The working copy W (full, symmetric) and the factor L.
+        // The working copy W, lower triangle only; the columns of L take
+        // the place of the eliminated ones.
         let mut w = vec![T::ZERO; n * n];
         for j in 0..n {
             for i in j..n {
                 w[i + j * n] = a.get(i, j);
-                w[j + i * n] = a.get(i, j);
             }
         }
-        let mut l = vec![T::ZERO; n * n];
         let mut fwd: Vec<usize> = (0..n).collect();
         let mut two = vec![false; n];
         // `first[k]`: a 2×2 block starts at k.
         let mut first = vec![false; n];
         let mut diag = vec![T::ZERO; n];
         let mut off = vec![T::ZERO; n];
-        let swap = |w: &mut [T], l: &mut [T], fwd: &mut [usize], k: usize, r: usize| {
+        // The two columns of a 2×2 pivot before the division (B5).
+        let (mut xs, mut ys) = (vec![T::ZERO; n], vec![T::ZERO; n]);
+        // B4, for `k < r`, on the lower triangle.
+        let swap = |w: &mut [T], fwd: &mut [usize], k: usize, r: usize| {
             if k == r {
                 return;
             }
-            for c in 0..n {
+            for c in 0..k {
                 w.swap(k + c * n, r + c * n);
             }
-            for c in 0..n {
-                w.swap(c + k * n, c + r * n);
+            w.swap(k + k * n, r + r * n);
+            for i in k + 1..r {
+                w.swap(i + k * n, r + i * n);
             }
-            for c in 0..k {
-                l.swap(k + c * n, r + c * n);
+            for i in r + 1..n {
+                w.swap(i + k * n, i + r * n);
             }
             fwd.swap(k, r);
         };
@@ -502,20 +516,22 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             let size = if is_exact_zero(lambda) || !lt(akk, alpha * lambda) {
                 1 // B1, B2
             } else {
-                // B3.
+                // B3: row `r` of the symmetric matrix, in the order of its
+                // columns — its row in the triangle, then its column.
                 let mut sigma = T::ZERO;
-                for i in k..n {
-                    if i != r {
-                        sigma = sigma.max(w[i + r * n].abs());
-                    }
+                for i in k..r {
+                    sigma = sigma.max(w[r + i * n].abs());
+                }
+                for i in r + 1..n {
+                    sigma = sigma.max(w[i + r * n].abs());
                 }
                 if !lt(akk * sigma, alpha * lambda * lambda) {
                     1
                 } else if !lt(w[r + r * n].abs(), alpha * sigma) {
-                    swap(&mut w, &mut l, &mut fwd, k, r);
+                    swap(&mut w, &mut fwd, k, r);
                     1
                 } else {
-                    swap(&mut w, &mut l, &mut fwd, k + 1, r);
+                    swap(&mut w, &mut fwd, k + 1, r);
                     2
                 }
             };
@@ -523,17 +539,18 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             if size == 1 {
                 let d = w[k + k * n];
                 diag[k] = d;
-                l[k + k * n] = T::ONE;
-                if !is_exact_zero(d) {
-                    for i in k + 1..n {
-                        l[i + k * n] = w[i + k * n] / d;
+                let (head, tail) = w.split_at_mut((k + 1) * n);
+                let lk = &mut head[k * n..];
+                if is_exact_zero(d) {
+                    lk[k + 1..].fill(T::ZERO);
+                } else {
+                    for l in &mut lk[k + 1..] {
+                        *l = *l / d;
                     }
-                    for j in k + 1..n {
-                        let ljd = l[j + k * n] * d;
-                        for i in j..n {
-                            let v = w[i + j * n] - l[i + k * n] * ljd;
-                            w[i + j * n] = v;
-                            w[j + i * n] = v;
+                    for (j, col) in (k + 1..n).zip(tail.chunks_exact_mut(n)) {
+                        let ljd = lk[j] * d;
+                        for (v, &l) in col[j..].iter_mut().zip(&lk[j..]) {
+                            *v -= l * ljd;
                         }
                     }
                 }
@@ -547,20 +564,20 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
                 two[k] = true;
                 two[k + 1] = true;
                 first[k] = true;
-                l[k + k * n] = T::ONE;
-                l[k + 1 + (k + 1) * n] = T::ONE;
+                let (head, tail) = w.split_at_mut((k + 2) * n);
+                let (lk, lk1) = head[k * n..].split_at_mut(n);
+                xs[k + 2..].copy_from_slice(&lk[k + 2..]);
+                ys[k + 2..].copy_from_slice(&lk1[k + 2..]);
                 for i in k + 2..n {
-                    let (x, y) = (w[i + k * n], w[i + (k + 1) * n]);
+                    let (x, y) = (xs[i], ys[i]);
                     // [x y] E⁻¹, E⁻¹ = [e22 −e21; −e21 e11] / det.
-                    l[i + k * n] = (x * e22 - y * e21) / det;
-                    l[i + (k + 1) * n] = (y * e11 - x * e21) / det;
+                    lk[i] = (x * e22 - y * e21) / det;
+                    lk1[i] = (y * e11 - x * e21) / det;
                 }
-                for j in k + 2..n {
-                    let (xj, yj) = (w[j + k * n], w[j + (k + 1) * n]);
-                    for i in j..n {
-                        let v = w[i + j * n] - (l[i + k * n] * xj + l[i + (k + 1) * n] * yj);
-                        w[i + j * n] = v;
-                        w[j + i * n] = v;
+                for (j, col) in (k + 2..n).zip(tail.chunks_exact_mut(n)) {
+                    let (xj, yj) = (xs[j], ys[j]);
+                    for ((v, &l0), &l1) in col[j..].iter_mut().zip(&lk[j..]).zip(&lk1[j..]) {
+                        *v -= l0 * xj + l1 * yj;
                     }
                 }
                 k += 2;
@@ -573,7 +590,7 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
                 let v = if first[j] && i == j + 1 {
                     off[j]
                 } else {
-                    l[i + j * n]
+                    w[i + j * n]
                 };
                 a.set(i, j, v);
             }
@@ -817,6 +834,146 @@ fn as_f64<T: Real>(a: &DenseBlock<T>) -> Option<&DenseBlock<f64>> {
 /// As [`as_f64`], mutable.
 fn as_f64_mut<T: Real>(a: &mut DenseBlock<T>) -> Option<&mut DenseBlock<f64>> {
     (a as &mut dyn core::any::Any).downcast_mut()
+}
+
+/// Algorithm B as the first three editions wrote it — a full symmetric
+/// working copy and a separate `L`, every trailing entry written twice —
+/// kept as the oracle of [`NaiveDense`]'s `sytrf`: the same bits.
+#[cfg(test)]
+#[allow(clippy::too_many_lines)] // steps B1–B5 in order, as they were
+pub(crate) fn sytrf_reference<T: Real>(
+    a: &mut DenseBlock<T>,
+    perm: &mut Perm,
+    pivot_2x2: &mut Vec<bool>,
+) -> Result<Inertia, DenseError> {
+    let n = a.square()?;
+    let alpha = bk_alpha::<T>();
+    // The working copy W (full, symmetric) and the factor L.
+    let mut w = vec![T::ZERO; n * n];
+    for j in 0..n {
+        for i in j..n {
+            w[i + j * n] = a.get(i, j);
+            w[j + i * n] = a.get(i, j);
+        }
+    }
+    let mut l = vec![T::ZERO; n * n];
+    let mut fwd: Vec<usize> = (0..n).collect();
+    let mut two = vec![false; n];
+    // `first[k]`: a 2×2 block starts at k.
+    let mut first = vec![false; n];
+    let mut diag = vec![T::ZERO; n];
+    let mut off = vec![T::ZERO; n];
+    let swap = |w: &mut [T], l: &mut [T], fwd: &mut [usize], k: usize, r: usize| {
+        if k == r {
+            return;
+        }
+        for c in 0..n {
+            w.swap(k + c * n, r + c * n);
+        }
+        for c in 0..n {
+            w.swap(c + k * n, c + r * n);
+        }
+        for c in 0..k {
+            l.swap(k + c * n, r + c * n);
+        }
+        fwd.swap(k, r);
+    };
+    let mut k = 0;
+    while k < n {
+        // B1.
+        let mut lambda = T::ZERO;
+        let mut r = k;
+        for i in k + 1..n {
+            if lt(lambda, w[i + k * n].abs()) {
+                lambda = w[i + k * n].abs();
+                r = i;
+            }
+        }
+        let akk = w[k + k * n].abs();
+        let size = if is_exact_zero(lambda) || !lt(akk, alpha * lambda) {
+            1 // B1, B2
+        } else {
+            // B3.
+            let mut sigma = T::ZERO;
+            for i in k..n {
+                if i != r {
+                    sigma = sigma.max(w[i + r * n].abs());
+                }
+            }
+            if !lt(akk * sigma, alpha * lambda * lambda) {
+                1
+            } else if !lt(w[r + r * n].abs(), alpha * sigma) {
+                swap(&mut w, &mut l, &mut fwd, k, r);
+                1
+            } else {
+                swap(&mut w, &mut l, &mut fwd, k + 1, r);
+                2
+            }
+        };
+        // B5.
+        if size == 1 {
+            let d = w[k + k * n];
+            diag[k] = d;
+            l[k + k * n] = T::ONE;
+            if !is_exact_zero(d) {
+                for i in k + 1..n {
+                    l[i + k * n] = w[i + k * n] / d;
+                }
+                for j in k + 1..n {
+                    let ljd = l[j + k * n] * d;
+                    for i in j..n {
+                        let v = w[i + j * n] - l[i + k * n] * ljd;
+                        w[i + j * n] = v;
+                        w[j + i * n] = v;
+                    }
+                }
+            }
+            k += 1;
+        } else {
+            let (e11, e21, e22) = (w[k + k * n], w[k + 1 + k * n], w[k + 1 + (k + 1) * n]);
+            let det = e11 * e22 - e21 * e21;
+            diag[k] = e11;
+            diag[k + 1] = e22;
+            off[k] = e21;
+            two[k] = true;
+            two[k + 1] = true;
+            first[k] = true;
+            l[k + k * n] = T::ONE;
+            l[k + 1 + (k + 1) * n] = T::ONE;
+            for i in k + 2..n {
+                let (x, y) = (w[i + k * n], w[i + (k + 1) * n]);
+                // [x y] E⁻¹, E⁻¹ = [e22 −e21; −e21 e11] / det.
+                l[i + k * n] = (x * e22 - y * e21) / det;
+                l[i + (k + 1) * n] = (y * e11 - x * e21) / det;
+            }
+            for j in k + 2..n {
+                let (xj, yj) = (w[j + k * n], w[j + (k + 1) * n]);
+                for i in j..n {
+                    let v = w[i + j * n] - (l[i + k * n] * xj + l[i + (k + 1) * n] * yj);
+                    w[i + j * n] = v;
+                    w[j + i * n] = v;
+                }
+            }
+            k += 2;
+        }
+    }
+    // Output.
+    for j in 0..n {
+        a.set(j, j, diag[j]);
+        for i in j + 1..n {
+            let v = if first[j] && i == j + 1 {
+                off[j]
+            } else {
+                l[i + j * n]
+            };
+            a.set(i, j, v);
+        }
+    }
+    *perm = Perm::from_fwd(fwd.into_iter().map(crate::perm::idx32).collect())
+        .map_err(|_| DenseError::Dimension)?;
+    pivot_2x2.clear();
+    pivot_2x2.extend_from_slice(&two);
+    Ok(block_inertia(a, pivot_2x2))
 }
 
 /// The inertia of the block diagonal `B` stored by `sytrf`.
@@ -1366,6 +1523,84 @@ mod tests {
         FaerDense.sytrf(&mut b, &mut p, &mut t).unwrap();
         assert_eq!(t, vec![true, true]);
         assert!(faer_impl::bunch_kaufman_2x2_holds(&b, &t));
+    }
+
+    /// `NaiveDense::sytrf` (lower triangle, `L` in place) returns the bits
+    /// of Algorithm B as it was written with the full symmetric copy:
+    /// factor, permutation, `2×2` marks and inertia, on dense, sparse and
+    /// rank-deficient symmetric blocks with entries of several magnitudes
+    /// (every branch of B1–B3 and the zero pivot of B5 are taken; counted).
+    #[test]
+    fn sytrf_returns_the_bits_of_the_reference() {
+        let mut seed = 0x243f_6a88_85a3_08d3_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            f64::from(u32::try_from(seed % 2_000_001).unwrap()) / 2_000_000.0
+        };
+        let (mut pairs, mut swaps, mut zeros, mut cases) = (0, 0, 0, 0);
+        for n in (1..40).chain([63, 64, 65, 97, 150]) {
+            for kind in 0..6 {
+                let mut a = DenseBlock::zeros(n, n);
+                let density = [1.0, 0.5, 0.15, 1.0, 0.4, 0.3][kind];
+                for j in 0..n {
+                    for i in j..n {
+                        if i != j && next() > density {
+                            continue;
+                        }
+                        let mut v = 2.0 * next() - 1.0;
+                        if kind == 3 {
+                            v *= 10f64.powf(8.0 * next() - 4.0);
+                        }
+                        if i == j && kind >= 4 {
+                            // A zero diagonal: 2×2 pivots, as on the dual
+                            // rows of an augmented system.
+                            v = if next() < 0.7 { 0.0 } else { v * 1e-3 };
+                        }
+                        a.set(i, j, v);
+                    }
+                }
+                if kind == 5 && n > 2 {
+                    // A zero row and column, and a repeated one.
+                    let z = n / 2;
+                    for i in 0..n {
+                        let (r, c) = (i.max(z), i.min(z));
+                        a.set(r, c, 0.0);
+                    }
+                }
+                let (mut f, mut g) = (a.clone(), a.clone());
+                let (mut p, mut q) = (Perm::identity(0), Perm::identity(0));
+                let (mut two, mut two_ref) = (Vec::new(), Vec::new());
+                let got = NaiveDense.sytrf(&mut f, &mut p, &mut two).unwrap();
+                let want = sytrf_reference(&mut g, &mut q, &mut two_ref).unwrap();
+                assert_eq!(got, want, "n {n} kind {kind}");
+                assert_eq!(p.fwd, q.fwd, "n {n} kind {kind}");
+                assert_eq!(two, two_ref, "n {n} kind {kind}");
+                for j in 0..n {
+                    for i in j..n {
+                        assert_eq!(
+                            f.get(i, j).to_bits(),
+                            g.get(i, j).to_bits(),
+                            "n {n} kind {kind} ({i}, {j})"
+                        );
+                    }
+                }
+                pairs += two.iter().filter(|&&t| t).count() / 2;
+                swaps += p
+                    .fwd
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &x)| x as usize != i)
+                    .count();
+                zeros += (0..n).filter(|&j| !two[j] && f.get(j, j) == 0.0).count();
+                cases += 1;
+            }
+        }
+        assert!(
+            pairs > 500 && swaps > 2000 && zeros > 20,
+            "{pairs} {swaps} {zeros} of {cases}"
+        );
     }
 
     proptest! {
