@@ -5,6 +5,18 @@ All notable changes to `xingo-sparse` are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/); before 1.0, a minor
 version may change the public API.
 
+## [Unreleased]
+
+### Changed
+
+- `SupernodalLdl` with the feature `parallel`: all the updates of a
+  supernode run on the threads, its columns shared out in ranges (step
+  N3b), instead of the panels of each large update alone. Same bits. On
+  the augmented systems of an interior-point method the root supernode
+  receives thousands of small updates, which were sequential: pds-20
+  20.7 → 16.4 s, pds-10 3.84 → 3.14 s, dfl001 3.65 → 3.22 s on 8 threads
+  (Apple M2 Pro, time of the whole method).
+
 ## [0.7.0] — 2026-12-19
 
 The numeric phase of `SupernodalLdl` on several threads, and a faster `Amd`

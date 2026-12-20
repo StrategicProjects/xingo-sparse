@@ -147,6 +147,26 @@
 //!     N3b. [Updates.] For every `(d, a, b)` in the list of `s` (A7),
 //!          Algorithm U: `L_s ← L_s − L_d[a.., :] Δ_d L_d[a..b, :]ᵀ` on the
 //!          rows and columns `loc` says, lower part only.
+//!          *Threads* (feature `parallel`, [`SupernodalOptions::threads`]
+//!          `T > 1`). An entry of column `c` of `s` receives, from each
+//!          update, terms computed from `L_d` and `Δ_d` alone, and no
+//!          update reads `L_s`: the columns of `s` are independent. When
+//!          `ncols(s) ≥ 2 PANEL` and the updates of `s` add up to `Σ n_m
+//!          n_r ncols(d) ≥ PAR_UPDATE` multiply-adds, the columns of `s`
+//!          are shared out in `4T` ranges and each task runs the loop
+//!          above on its range `[c₀, c₁)`: of the update `(d, a, b)` it
+//!          takes `(d, a′, b′)`, the rows of `R_d[a..b)` in `[c₀, c₁)`
+//!          (two binary searches, `R_d` being increasing; nothing when
+//!          empty). Each entry receives the same terms in the same order
+//!          (increasing `d` in the list, and inside Algorithm U
+//!          increasing `k`, whatever the panels: step U0), so no bit
+//!          changes. A task has its own scratch, `UPDATE_SCRATCH / T`
+//!          scalars a block. Measured on the augmented systems of the
+//!          barrier, where the root supernode receives thousands of small
+//!          updates: pds-20 20.7 → 16.4 s on 8 threads against sharing
+//!          out only the panels of each large update, which this
+//!          replaces (a single large update is shared out by columns
+//!          all the same).
 //!     N3c. [Factor.] Algorithm D on the block of `s`: the diagonal block
 //!          `A₁₁ = L₁₁ Δ_s L₁₁ᵀ` with the bumping of step K3 under the
 //!          signs `σ` of its columns, then `L₂₁ ← A₂₁ L₁₁⁻ᵀ Δ_s⁻¹` for the
@@ -199,15 +219,9 @@
 //!     panel, as before. Each entry of `C` still subtracts its products
 //!     in increasing `k`, so the panels change no bit with a kernel that
 //!     sums in that order (`NaiveDense`).
-//!     *Threads* (feature `parallel`, [`SupernodalOptions::threads`] `T >
-//!     1`). The `j` panels are independent — each one computes its `C`
-//!     and scatters it into its own columns of `s` — so, when `n_m ≥ 2
-//!     PANEL` and `n_m n_r ncols(d) ≥ PAR_UPDATE`, they are made
-//!     `⌈n_m / 2T⌉` columns wide (at least [`PANEL`]) and run on the `T`
-//!     threads, each with its own scratch — `UPDATE_SCRATCH / T` scalars
-//!     a block, so that the scratch of all the threads is that of one;
-//!     the `k` panels are as much narrower. By the paragraph above no bit
-//!     changes.
+//!     The `j` panels of two calls on disjoint ranges of `[a, b)` are
+//!     computed alike, entry by entry: step N3b on the threads relies on
+//!     it.
 //! U1. `A ← L_d[a.., :]` (`n_r × ncols(d)`), `B ← L_d[a..b, :] Δ_d`
 //!     (`n_m × ncols(d)`, the columns scaled by `d_k`), gathered into
 //!     scratch blocks (the rows of a column-major block are strided, and a
@@ -724,7 +738,7 @@ pub struct SupernodalOptions {
     /// growth that turns the pivots below into rounding noise and leaves
     /// the merely small pivots of a barrier method alone).
     pub pivot_threshold: f64,
-    /// Threads of the numeric phase (steps U0 and D3 of Algorithm N): `1`
+    /// Threads of the numeric phase (steps N3b and D3 of Algorithm N): `1`
     /// (the default) is sequential, `0` one per CPU. The factor is the
     /// same for every value, bit for bit. Ignored — sequential — without
     /// the feature `parallel`, and on the `LBLᵀ` path.
@@ -1311,7 +1325,8 @@ fn scatter_col<T: Real>(a: &mut DenseBlock<T>, col: usize, r0: usize, r1: usize,
 /// update on. A size of work, not a numerical threshold (as the next one).
 #[cfg(feature = "parallel")]
 const PAR_TRAILING: usize = 1 << 20;
-/// Step U0 on several threads from this many multiply-adds of an update on.
+/// Step N3b on several threads from this many multiply-adds of the updates
+/// of a supernode on.
 #[cfg(feature = "parallel")]
 const PAR_UPDATE: usize = 1 << 21;
 
@@ -1547,88 +1562,76 @@ fn factor_block<T: Real, K: DenseKernel<T>>(
     Ok(())
 }
 
-/// Step U0 on the threads of `pool`: Algorithm U with the `j` panels
-/// `⌈n_m / 2T⌉` columns wide, one a task with its own scratch.
+/// Step N3b on the threads of `th`: the columns of the supernode `s` are
+/// shared out in ranges, and each task applies to its range, in the order
+/// of the sequential loop, the part of every update that falls in it.
+/// Returns `false`, with nothing done, when the updates of `s` are too
+/// small to share.
 #[cfg(feature = "parallel")]
-#[allow(clippy::too_many_arguments)] // the operands of Algorithm U
-fn update_on_threads<T: Real, K: DenseKernel<T>>(
+#[allow(clippy::too_many_arguments)] // the operands of step N3b
+fn updates_on_threads<T: Real, K: DenseKernel<T>>(
     th: &Threads<T>,
-    ld: &DenseBlock<T>,
-    dd: &[T],
-    pat_d: &[u32],
-    a: usize,
-    b: usize,
+    symbolic: &SymbolicLdl,
+    s: usize,
+    head: &[DenseBlock<T>],
+    dhead: &[T],
     ls: &mut DenseBlock<T>,
-    s0: usize,
     loc: &[u32],
+    kernel_path: bool,
+    min_cols: usize,
     kernel: &K,
-    cap: usize,
-) {
+) -> bool {
     use rayon::prelude::*;
-    let (nrd, ncd) = (ld.rows, ld.cols);
-    let (nm, nr) = (b - a, nrd - ncd - a);
-    let nrs = ls.rows;
-    let threads = th.pool.current_num_threads();
-    let wide = nm.div_ceil(2 * threads).max(PANEL);
-    // The scratch of the sequential code, shared out among the threads.
-    let cap = cap / threads;
-    // The columns of `s` of each panel, split off in order (`R_d` is
-    // increasing).
-    let mut parts = Vec::with_capacity(nm.div_ceil(wide));
-    let mut rest = &mut ls.data[..];
-    let mut at = 0;
-    let mut j0 = 0;
-    while j0 < nm {
-        let j1 = (j0 + wide).min(nm);
-        let lo = pat_d[a + j0] as usize - s0;
-        let hi = pat_d[a + j1 - 1] as usize - s0 + 1;
-        let (_, tail) = rest.split_at_mut((lo - at) * nrs);
-        let (mine, tail) = tail.split_at_mut((hi - lo) * nrs);
-        parts.push((j0, j1, lo, mine));
-        rest = tail;
-        at = hi;
-        j0 = j1;
+    let st = &symbolic.shared;
+    let (s0, s1) = st.cols(s);
+    let nc = s1 - s0;
+    let upd = symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1];
+    if nc < 2 * PANEL {
+        return false;
     }
+    let mut work = 0_usize;
+    for u in upd.clone() {
+        let d = symbolic.upd_d[u] as usize;
+        let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
+        let (d0, d1) = st.cols(d);
+        work = work.saturating_add((b - a) * (st.pattern(d).len() - a) * (d1 - d0));
+    }
+    if work < PAR_UPDATE {
+        return false;
+    }
+    let threads = th.pool.current_num_threads();
+    let wide = nc.div_ceil(4 * threads).max(PANEL / 2);
+    let nrs = ls.rows;
+    let cap = UPDATE_SCRATCH / threads;
     th.pool.install(|| {
-        parts.into_par_iter().for_each(|(j0, j1, lo, out)| {
-            let rows = nr - j0;
-            let width = (cap / rows).max(PANEL);
-            let wj = j1 - j0;
-            let ws = &mut *th.scratch();
-            let (ab, bb, cb) = (&mut ws.a, &mut ws.b, &mut ws.c);
-            fit(cb, rows, wj);
-            cb.data.fill(T::ZERO);
-            let mut k0 = 0;
-            while k0 < ncd {
-                let k1 = (k0 + width).min(ncd);
-                let wk = k1 - k0;
-                fit(ab, rows, wk);
-                for k in k0..k1 {
-                    let dst = &mut ab.data[(k - k0) * rows..(k - k0 + 1) * rows];
-                    gather_col(ld, k, ncd + a + j0, nrd, dst);
-                }
-                fit(bb, wj, wk);
-                for (k, &dk) in dd.iter().enumerate().take(k1).skip(k0) {
-                    for (x, &l) in bb.data[(k - k0) * wj..(k - k0 + 1) * wj]
-                        .iter_mut()
-                        .zip(&ld.data[k * nrd + ncd + a + j0..k * nrd + ncd + a + j1])
-                    {
-                        *x = l * dk;
+        ls.data
+            .par_chunks_mut(wide * nrs)
+            .enumerate()
+            .for_each(|(p, out)| {
+                let c0 = s0 + p * wide;
+                let c1 = c0 + out.len() / nrs;
+                let ws = &mut *th.scratch();
+                for u in upd.clone() {
+                    let d = symbolic.upd_d[u] as usize;
+                    let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
+                    let (d0, d1) = st.cols(d);
+                    let pat_d = st.pattern(d);
+                    // The rows of `d` in the columns `[c0, c1)` of `s`.
+                    let a1 = a + pat_d[a..b].partition_point(|&r| (r as usize) < c0);
+                    let b1 = a + pat_d[a..b].partition_point(|&r| (r as usize) < c1);
+                    if a1 == b1 {
+                        continue;
+                    }
+                    let (ld, dd) = (&head[d], &dhead[d0..d1]);
+                    if kernel_path && d1 - d0 >= min_cols {
+                        update_kernel(ld, dd, pat_d, a1, b1, out, nrs, c0, loc, ws, kernel, cap);
+                    } else {
+                        update_scalar(ld, dd, pat_d, a1, b1, out, nrs, c0, loc);
                     }
                 }
-                kernel.gemm_sub(ab, bb, cb);
-                k0 = k1;
-            }
-            for j in j0..j1 {
-                let cj = pat_d[a + j] as usize - s0 - lo;
-                let col = &cb.data[(j - j0) * rows..(j - j0 + 1) * rows];
-                let dst = &mut out[cj * nrs..(cj + 1) * nrs];
-                for i in j..nr {
-                    dst[loc[pat_d[a + i] as usize] as usize] += col[i - j0];
-                }
-            }
-        });
+            });
     });
+    true
 }
 
 /// Algorithm U, kernel path: `L_s ← L_s − L_d[a.., :] Δ_d L_d[a..b, :]ᵀ`
@@ -1640,26 +1643,17 @@ fn update_kernel<T: Real, K: DenseKernel<T>>(
     pat_d: &[u32],
     a: usize,
     b: usize,
-    ls: &mut DenseBlock<T>,
+    out: &mut [T],
+    nrs: usize,
     s0: usize,
     loc: &[u32],
     ws: &mut Scratch<T>,
     kernel: &K,
     cap: usize,
-    par: Option<&Threads<T>>,
 ) {
     let (nrd, ncd) = (ld.rows, ld.cols);
     let e = nrd - ncd;
     let (nm, nr) = (b - a, e - a);
-    let nrs = ls.rows;
-    #[cfg(not(feature = "parallel"))]
-    let _ = par;
-    // U0 on the threads: each `j` panel scatters into its own columns.
-    #[cfg(feature = "parallel")]
-    if let Some(pool) = par.filter(|_| nm >= 2 * PANEL && nm * nr * ncd >= PAR_UPDATE) {
-        update_on_threads(pool, ld, dd, pat_d, a, b, ls, s0, loc, kernel, cap);
-        return;
-    }
     // U0: the panels. One of each when the operands are small.
     let mut j0 = 0;
     while j0 < nm {
@@ -1701,7 +1695,7 @@ fn update_kernel<T: Real, K: DenseKernel<T>>(
         for j in j0..j1 {
             let cj = pat_d[a + j] as usize - s0;
             let col = &cb.data[(j - j0) * rows..(j - j0 + 1) * rows];
-            let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
+            let dst = &mut out[cj * nrs..(cj + 1) * nrs];
             for i in j..nr {
                 dst[loc[pat_d[a + i] as usize] as usize] += col[i - j0];
             }
@@ -1719,19 +1713,19 @@ fn update_scalar<T: Real>(
     pat_d: &[u32],
     a: usize,
     b: usize,
-    ls: &mut DenseBlock<T>,
+    out: &mut [T],
+    nrs: usize,
     s0: usize,
     loc: &[u32],
 ) {
     let (nrd, ncd) = (ld.rows, ld.cols);
     let e = nrd - ncd;
-    let nrs = ls.rows;
     for (k, &dk) in dd.iter().enumerate() {
         let col = &ld.data[k * nrd + ncd..(k + 1) * nrd];
         for j in a..b {
             let t = col[j] * dk;
             let cj = pat_d[j] as usize - s0;
-            let dst = &mut ls.data[cj * nrs..(cj + 1) * nrs];
+            let dst = &mut out[cj * nrs..(cj + 1) * nrs];
             for i in j..e {
                 dst[loc[pat_d[i] as usize] as usize] -= col[i] * t;
             }
@@ -2566,8 +2560,31 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
             let (head, tail) = blocks.split_at_mut(s);
             let ls = &mut tail[0];
             let (dhead, dtail) = diag.split_at_mut(s0);
+            // N3b on the threads: the columns of `s` shared out.
+            #[cfg(feature = "parallel")]
+            let shared = pool.as_ref().is_some_and(|th| {
+                updates_on_threads(
+                    th,
+                    symbolic,
+                    s,
+                    head,
+                    dhead,
+                    ls,
+                    &loc,
+                    kernel_path,
+                    min_cols,
+                    &self.kernel,
+                )
+            });
+            #[cfg(not(feature = "parallel"))]
+            let shared = false;
             // N3b.
-            for u in symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1] {
+            let upd = if shared {
+                0..0
+            } else {
+                symbolic.upd_ptr[s]..symbolic.upd_ptr[s + 1]
+            };
+            for u in upd {
                 let d = symbolic.upd_d[u] as usize;
                 let (a, b) = (symbolic.upd_from[u] as usize, symbolic.upd_to[u] as usize);
                 let (d0, d1) = st.cols(d);
@@ -2579,16 +2596,16 @@ impl<T: Real, K: DenseKernel<T>> SupernodalLdl<T, K> {
                         pat_d,
                         a,
                         b,
-                        ls,
+                        &mut ls.data,
+                        ls.rows,
                         s0,
                         &loc,
                         &mut ws,
                         &self.kernel,
                         UPDATE_SCRATCH,
-                        pool.as_ref(),
                     );
                 } else {
-                    update_scalar(ld, dd, pat_d, a, b, ls, s0, &loc);
+                    update_scalar(ld, dd, pat_d, a, b, &mut ls.data, ls.rows, s0, &loc);
                 }
             }
             // N3c.
@@ -3707,13 +3724,13 @@ mod tests {
                 &pat_d,
                 a,
                 b,
-                &mut ls,
+                &mut ls.data,
+                ncs + nps,
                 s0,
                 &loc,
                 &mut ws,
                 &NaiveDense,
                 cap,
-                None,
             );
             (ls, ws.a.data.capacity().max(ws.c.data.capacity()))
         };
@@ -3732,7 +3749,7 @@ mod tests {
         assert!(big >= 80 * 70 && small <= 80 * PANEL, "{big} {small}");
         // And against the plain loops, to rounding.
         let mut ls = DenseBlock::zeros(ncs + nps, ncs);
-        update_scalar(&ld, &dd, &pat_d, a, b, &mut ls, s0, &loc);
+        update_scalar(&ld, &dd, &pat_d, a, b, &mut ls.data, ncs + nps, s0, &loc);
         for (x, y) in whole.data.iter().zip(&ls.data) {
             assert!(approx_eq(*x, *y, 1e-12), "{x} {y}");
         }
@@ -3847,12 +3864,14 @@ mod tests {
         }
     }
 
-    /// Steps U0 and D3 on several threads: two dense blocks of 100
+    /// Steps N3b and D3 on several threads: two dense blocks of 100
     /// columns, each coupled to every column of a dense block of 300, are
     /// three supernodes whose updates (`n_m = n_r = 300`, 100 columns) and
     /// trailing updates (300 columns) are above `PAR_UPDATE` and
     /// `PAR_TRAILING`. The factor is that of one thread, bit for bit, for
-    /// every number of threads.
+    /// every number of threads — with the updates on the kernel path, and
+    /// on the plain loops (a `min_supernode_cols` above the 100 columns of
+    /// the descendants and below the 300 of the root).
     #[cfg(feature = "parallel")]
     #[test]
     fn the_threads_return_the_bits_of_one() {
@@ -3881,14 +3900,15 @@ mod tests {
             }
         }
         let k = CscMatrix::from_triplets(n, n, &t).unwrap();
-        let opts = |threads| SupernodalOptions {
+        let opts = |threads, min_supernode_cols| SupernodalOptions {
             relax_zeros: 0,
             supernodal_switch: 0.0,
             threads,
+            min_supernode_cols,
             ..SupernodalOptions::default()
         };
-        let factor = |threads| {
-            let s = Naive::new(NaiveDense, opts(threads));
+        let factor = |threads, min_cols| {
+            let s = Naive::new(NaiveDense, opts(threads, min_cols));
             let sym = s
                 .analyze(&k.pattern(), KktForm::NormalEquations, &Natural)
                 .unwrap();
@@ -3898,13 +3918,15 @@ mod tests {
             s.solve(&num, &mut x);
             (num.blocks, num.diag, x)
         };
-        let one = factor(1);
-        for threads in [2, 3, 8, 0] {
-            let many = factor(threads);
-            assert_eq!(many.0, one.0, "{threads} threads");
-            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&many.1), bits(&one.1), "{threads} threads");
-            assert_eq!(bits(&many.2), bits(&one.2), "{threads} threads");
+        for min_cols in [SupernodalOptions::default().min_supernode_cols, 200] {
+            let one = factor(1, min_cols);
+            for threads in [2, 3, 8, 0] {
+                let many = factor(threads, min_cols);
+                assert_eq!(many.0, one.0, "{threads} threads");
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&many.1), bits(&one.1), "{threads} threads");
+                assert_eq!(bits(&many.2), bits(&one.2), "{threads} threads");
+            }
         }
     }
 
