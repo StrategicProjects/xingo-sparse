@@ -27,7 +27,13 @@ version may change the public API.
   it is given, with no working copy, and a pivoted block is copied back
   instead of taking the buffer of the scratch (which left every block the
   capacity of the largest one before it for the life of the factor). Peak
-  of the factorization with a root block of 3 587 columns: 948 → 700 MB.
+  of the factorization with a root block of 3 587 columns: 946 → 800 MB;
+  of an augmented system of 150 000 rows with a band: 553 → 433 MB.
+- `NaiveDense::sytrf` in panels: the update of the trailing block by a
+  pivot stays pending (at most 32 pivots) and is applied one column at a
+  time, in the order of the pivots; a row swap applies the panel first.
+  The same bits. The `LBLᵀ` factorization with a root block of 3 587
+  columns: 4.4 → 3.3 s; of 1 898: 0.33 → 0.21 s.
 
 ## [0.7.1] — 2026-12-20
 

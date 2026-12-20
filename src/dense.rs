@@ -68,13 +68,33 @@
 //!     trailing block; `2×2` — `[l_ik, l_i,k+1] ← [w_ik, w_i,k+1] E⁻¹` and
 //!     `W ← W − [w_k w_k+1] E⁻¹ [w_k w_k+1]ᵀ`; advance `k` by 1 or 2.
 //! `W` is the lower triangle of `A` itself — no copy, and the output
-//! below is what the elimination leaves. Each entry of the trailing block
-//! is written once per pivot, down its
-//! column (until 0.7.1 the copy was the full symmetric matrix and every
-//! entry was written twice, the second time across the columns: 13.6 →
-//! 6.8 s on an `LBLᵀ` with a root block of 3 587 columns, the same bits —
-//! the test `sytrf_returns_the_bits_of_the_reference` keeps the old code
-//! as its oracle).
+//! below is what the elimination leaves (until 0.7.1 the copy was the full
+//! symmetric matrix and every entry was written twice, the second time
+//! across the columns: 13.6 → 6.8 s on an `LBLᵀ` with a root block of
+//! 3 587 columns).
+//!
+//! *Panels (step B5 delayed).* Written as above, every pivot sweeps the
+//! whole trailing block, which does not fit a cache: the memory sets the
+//! pace. The value of an entry depends only on the terms subtracted from
+//! it and on their order, so the update of B5 is *pending*: a pivot joins
+//! a list (a panel, at most `SYTRF_PANEL` = 32 pivots) and each trailing
+//! column keeps the count `s_j` of the pivots of the list already applied
+//! to it. A column is brought up to date — the pending pivots after `s_j`,
+//! in order, the same subtractions B5 would have made — when it is read:
+//! column `k` before B1, column `r` before B3; the entries `w_ri`, `k < i
+//! < r`, that B3 reads in other columns are computed aside, not stored.
+//! The list is applied to every trailing column and emptied (a *flush*)
+//! when it is full and **before any swap of B4**: a swap moves the entries
+//! `w_ik`, `k < i < r`, to `w_ri` — the row index of the term `l_i (l_j
+//! d)` becomes its column index, and `fl(l_i · fl(l_j d)) ≠ fl(l_j ·
+//! fl(l_i d))`. So inside a panel no row moves, an entry's terms are those
+//! of the plain algorithm in the same order with the same operands, and
+//! the factor has the same bits (the test
+//! `sytrf_returns_the_bits_of_the_reference` keeps the code of 0.7.1 as
+//! its oracle). A flush applies the list to one column at a time, four
+//! `1×1` pivots per pass: the column stays in the first-level cache and
+//! the panel in the second. A block whose every pivot swaps flushes at
+//! every pivot and costs what it did.
 //! Output in `A`: `B`'s diagonal on the diagonal, the off-diagonal of each
 //! `2×2` block at `(k + 1, k)` (where `L` has an implicit zero), `L` below;
 //! `pivot_2x2[k] = pivot_2x2[k + 1] = true` for a `2×2` block. The inertia
@@ -429,6 +449,100 @@ pub const GEMM_BLOCK_K: usize = 64;
 
 /// Bunch & Kaufman's `α = (1 + √17)/8` (a constant of Algorithm B, not a
 /// tuning knob: it minimizes the growth bound).
+/// The most pivots whose update of the trailing block is pending
+/// (Algorithm B, *Panels*): the columns of `L` of a panel are read once
+/// per trailing column and should stay in the second-level cache.
+const SYTRF_PANEL: usize = 32;
+
+/// A pivot of Algorithm B whose update of the trailing block is pending:
+/// its first column and, for a `2×2` pivot, where its two columns before
+/// the division start in the panel's buffer (`n` entries each).
+#[derive(Clone, Copy)]
+struct Pending {
+    col: usize,
+    raw: Option<usize>,
+}
+
+/// Applies the pending pivots `pend`, in order, to rows `j..n` of column
+/// `j` of the triangle `w`: the subtractions of step B5, entry by entry.
+/// Runs of `1×1` pivots go four to a pass (the same operations in the same
+/// order on each entry; fewer passes over the column).
+fn apply_pending<T: Real>(w: &mut [T], n: usize, pend: &[Pending], raw: &[T], j: usize) {
+    let (head, tail) = w.split_at_mut(j * n);
+    let col = &mut tail[j..n];
+    // Column `c` of `L`, rows `j..n`, and the multiplier `l_jc d_c`.
+    let one = |c: usize| -> (&[T], T) {
+        let l = &head[c * n + j..(c + 1) * n];
+        (l, l[0] * head[c + c * n])
+    };
+    let mut p = 0;
+    while p < pend.len() {
+        if let Some(at) = pend[p].raw {
+            let c = pend[p].col;
+            let l0 = &head[c * n + j..(c + 1) * n];
+            let l1 = &head[(c + 1) * n + j..(c + 2) * n];
+            let (xj, yj) = (raw[at + j], raw[at + n + j]);
+            for ((v, &a), &b) in col.iter_mut().zip(l0).zip(l1) {
+                *v -= a * xj + b * yj;
+            }
+            p += 1;
+        } else if p + 4 <= pend.len() && pend[p + 1..p + 4].iter().all(|q| q.raw.is_none()) {
+            let (l0, m0) = one(pend[p].col);
+            let (l1, m1) = one(pend[p + 1].col);
+            let (l2, m2) = one(pend[p + 2].col);
+            let (l3, m3) = one(pend[p + 3].col);
+            for ((((v, &a), &b), &c), &d) in col.iter_mut().zip(l0).zip(l1).zip(l2).zip(l3) {
+                let mut x = *v;
+                x -= a * m0;
+                x -= b * m1;
+                x -= c * m2;
+                x -= d * m3;
+                *v = x;
+            }
+            p += 4;
+        } else {
+            let (l0, m0) = one(pend[p].col);
+            for (v, &a) in col.iter_mut().zip(l0) {
+                *v -= a * m0;
+            }
+            p += 1;
+        }
+    }
+}
+
+/// The entry `(r, i)`, `r > i`, of the triangle `w` with the pending
+/// pivots `pend` applied, as [`apply_pending`] would leave it; `w` is not
+/// written.
+fn pending_entry<T: Real>(w: &[T], n: usize, pend: &[Pending], raw: &[T], r: usize, i: usize) -> T {
+    let mut v = w[r + i * n];
+    for q in pend {
+        let c = q.col;
+        if let Some(at) = q.raw {
+            v -= w[r + c * n] * raw[at + i] + w[r + (c + 1) * n] * raw[at + n + i];
+        } else {
+            v -= w[r + c * n] * (w[i + c * n] * w[c + c * n]);
+        }
+    }
+    v
+}
+
+/// Applies the panel to every column from `k` on and empties it.
+fn flush<T: Real>(
+    w: &mut [T],
+    n: usize,
+    pend: &mut Vec<Pending>,
+    raw: &mut Vec<T>,
+    applied: &mut [usize],
+    k: usize,
+) {
+    for j in k..n {
+        apply_pending(w, n, &pend[applied[j]..], raw, j);
+        applied[j] = 0;
+    }
+    pend.clear();
+    raw.clear();
+}
+
 fn bk_alpha<T: Real>() -> T {
     (T::ONE + T::from_f64(17.0).sqrt()) / T::from_f64(8.0)
 }
@@ -477,8 +591,11 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
         let w = &mut a.data[..];
         let mut fwd: Vec<usize> = (0..n).collect();
         let mut two = vec![false; n];
-        // The two columns of a 2×2 pivot before the division (B5).
-        let (mut xs, mut ys) = (vec![T::ZERO; n], vec![T::ZERO; n]);
+        // The panel: the pending pivots, the columns of the 2×2 ones
+        // before the division, and `s_j`.
+        let mut pend: Vec<Pending> = Vec::with_capacity(SYTRF_PANEL);
+        let mut raw: Vec<T> = Vec::new();
+        let mut applied = vec![0_usize; n];
         // B4, for `k < r`, on the lower triangle.
         let swap = |w: &mut [T], fwd: &mut [usize], k: usize, r: usize| {
             if k == r {
@@ -498,6 +615,8 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
         };
         let mut k = 0;
         while k < n {
+            apply_pending(w, n, &pend[applied[k]..], &raw, k);
+            applied[k] = pend.len();
             // B1.
             let mut lambda = T::ZERO;
             let mut r = k;
@@ -511,66 +630,72 @@ impl<T: Real> DenseKernel<T> for NaiveDense {
             let size = if is_exact_zero(lambda) || !lt(akk, alpha * lambda) {
                 1 // B1, B2
             } else {
-                // B3: row `r` of the symmetric matrix, in the order of its
-                // columns — its row in the triangle, then its column.
-                let mut sigma = T::ZERO;
-                for i in k..r {
-                    sigma = sigma.max(w[r + i * n].abs());
+                // B3: row `r` of the symmetric matrix — its row in the
+                // triangle (computed aside in the columns not up to date),
+                // then its column.
+                apply_pending(w, n, &pend[applied[r]..], &raw, r);
+                applied[r] = pend.len();
+                let mut sigma = w[r + k * n].abs();
+                for i in k + 1..r {
+                    let v = pending_entry(w, n, &pend[applied[i]..], &raw, r, i);
+                    sigma = sigma.max(v.abs());
                 }
                 for i in r + 1..n {
                     sigma = sigma.max(w[i + r * n].abs());
                 }
-                if !lt(akk * sigma, alpha * lambda * lambda) {
-                    1
-                } else if !lt(w[r + r * n].abs(), alpha * sigma) {
-                    swap(w, &mut fwd, k, r);
-                    1
+                if lt(akk * sigma, alpha * lambda * lambda) {
+                    let (at, size) = if lt(w[r + r * n].abs(), alpha * sigma) {
+                        (k + 1, 2)
+                    } else {
+                        (k, 1)
+                    };
+                    if at != r {
+                        // No row moves inside a panel.
+                        flush(w, n, &mut pend, &mut raw, &mut applied, k);
+                        swap(w, &mut fwd, at, r);
+                    }
+                    size
                 } else {
-                    swap(w, &mut fwd, k + 1, r);
-                    2
+                    1
                 }
             };
-            // B5.
+            // B5, the update pending.
             if size == 1 {
                 let d = w[k + k * n];
-                let (head, tail) = w.split_at_mut((k + 1) * n);
-                let lk = &mut head[k * n..];
+                let lk = &mut w[k * n..(k + 1) * n];
                 if is_exact_zero(d) {
                     lk[k + 1..].fill(T::ZERO);
                 } else {
                     for l in &mut lk[k + 1..] {
                         *l = *l / d;
                     }
-                    for (j, col) in (k + 1..n).zip(tail.chunks_exact_mut(n)) {
-                        let ljd = lk[j] * d;
-                        for (v, &l) in col[j..].iter_mut().zip(&lk[j..]) {
-                            *v -= l * ljd;
-                        }
-                    }
+                    pend.push(Pending { col: k, raw: None });
                 }
                 k += 1;
             } else {
+                debug_assert_eq!(applied[k + 1], pend.len(), "column k + 1 is up to date");
                 let (e11, e21, e22) = (w[k + k * n], w[k + 1 + k * n], w[k + 1 + (k + 1) * n]);
                 let det = e11 * e22 - e21 * e21;
                 two[k] = true;
                 two[k + 1] = true;
-                let (head, tail) = w.split_at_mut((k + 2) * n);
-                let (lk, lk1) = head[k * n..].split_at_mut(n);
-                xs[k + 2..].copy_from_slice(&lk[k + 2..]);
-                ys[k + 2..].copy_from_slice(&lk1[k + 2..]);
+                let at = raw.len();
+                raw.extend_from_slice(&w[k * n..(k + 2) * n]);
+                let (xs, ys) = raw[at..].split_at(n);
+                let (lk, lk1) = w[k * n..(k + 2) * n].split_at_mut(n);
                 for i in k + 2..n {
                     let (x, y) = (xs[i], ys[i]);
                     // [x y] E⁻¹, E⁻¹ = [e22 −e21; −e21 e11] / det.
                     lk[i] = (x * e22 - y * e21) / det;
                     lk1[i] = (y * e11 - x * e21) / det;
                 }
-                for (j, col) in (k + 2..n).zip(tail.chunks_exact_mut(n)) {
-                    let (xj, yj) = (xs[j], ys[j]);
-                    for ((v, &l0), &l1) in col[j..].iter_mut().zip(&lk[j..]).zip(&lk1[j..]) {
-                        *v -= l0 * xj + l1 * yj;
-                    }
-                }
+                pend.push(Pending {
+                    col: k,
+                    raw: Some(at),
+                });
                 k += 2;
+            }
+            if pend.len() == SYTRF_PANEL {
+                flush(w, n, &mut pend, &mut raw, &mut applied, k);
             }
         }
         *perm = Perm::from_fwd(fwd.into_iter().map(crate::perm::idx32).collect())
@@ -1519,9 +1644,9 @@ mod tests {
         };
         let (mut pairs, mut swaps, mut zeros, mut cases) = (0, 0, 0, 0);
         for n in (1..40).chain([63, 64, 65, 97, 150]) {
-            for kind in 0..6 {
+            for kind in 0..8 {
                 let mut a = DenseBlock::zeros(n, n);
-                let density = [1.0, 0.5, 0.15, 1.0, 0.4, 0.3][kind];
+                let density = [1.0, 0.5, 0.15, 1.0, 0.4, 0.3, 1.0, 0.6][kind];
                 for j in 0..n {
                     for i in j..n {
                         if i != j && next() > density {
@@ -1531,7 +1656,13 @@ mod tests {
                         if kind == 3 {
                             v *= 10f64.powf(8.0 * next() - 4.0);
                         }
-                        if i == j && kind >= 4 {
+                        if i == j && kind >= 6 && (kind == 6 || next() < 0.9) {
+                            // A dominant diagonal: full panels, no swap
+                            // (kind 6); with a few weak pivots among them
+                            // (kind 7).
+                            v += if v < 0.0 { -2.0 } else { 2.0 }
+                                * f64::from(u32::try_from(n).unwrap());
+                        } else if i == j && kind >= 4 {
                             // A zero diagonal: 2×2 pivots, as on the dual
                             // rows of an augmented system.
                             v = if next() < 0.7 { 0.0 } else { v * 1e-3 };
